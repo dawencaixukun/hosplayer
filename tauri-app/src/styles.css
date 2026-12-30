@@ -409,9 +409,7 @@ input {
   position: relative;
 }
 .crumb-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
+  position: fixed;
   min-width: 120px;
   max-width: 220px;
   padding: 4px;

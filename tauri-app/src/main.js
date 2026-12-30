@@ -330,11 +330,14 @@ document.addEventListener('keydown', (e) => {
     closeCrumbMenu();
   }
 });
+// fixed 定位的菜单：窗口缩放或列表滚动时跟按钮脱位，直接关掉
+window.addEventListener('resize', closeCrumbMenu);
+window.addEventListener('scroll', closeCrumbMenu, true);
 function renderDirCrumbs(curDir) {
   const el = $('dir-crumbs');
   const up = $('btn-dir-up');
   if (!el) return;
-  crumbMenuEl = null;
+  closeCrumbMenu();
   const segs = curDir ? curDir.split('/').filter(Boolean) : [];
   if (up) up.classList.toggle('hidden', segs.length === 0);
   el.innerHTML = '';
@@ -389,7 +392,12 @@ function renderDirCrumbs(curDir) {
           });
           menu.appendChild(b);
         });
-        el.appendChild(menu);
+        // 菜单必须挂到 body：.dir-crumbs 为 nowrap 截断设了 overflow:hidden，挂在里面会被裁掉
+        const rect = dots.getBoundingClientRect();
+        menu.style.position = 'fixed';
+        menu.style.left = `${Math.max(8, Math.round(rect.left))}px`;
+        menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+        document.body.appendChild(menu);
         crumbMenuEl = menu;
       });
       el.appendChild(dots);
