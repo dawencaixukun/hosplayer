@@ -24,6 +24,8 @@ pub struct Pack {
     pub path: PathBuf,
     pub source_path: PathBuf,
     pub name: String,
+    /// 相对 packs 根目录的所在目录（正斜杠，如 "抖音/搞笑"；根目录为空串）。
+    pub rel_dir: String,
     pub samples: Vec<f32>, // interleaved stereo (L, R, L, R...)
     pub samplerate: u32,
     pub duration_s: f64,
@@ -42,6 +44,7 @@ pub struct Pack {
 pub struct PackDto {
     pub index: usize,
     pub name: String,
+    pub dir: String,
     pub source_file: String,
     pub duration_s: f64,
     pub source_rate: u32,
@@ -60,6 +63,7 @@ impl Pack {
         PackDto {
             index,
             name: self.name.clone(),
+            dir: self.rel_dir.clone(),
             source_file: self
                 .source_path
                 .file_name()
@@ -629,8 +633,10 @@ fn prune_adapt_caches(root: &Path, keep_key: &str) {
 }
 
 /// 删除某个语音包在所有档位缓存目录里的适配文件 + manifest 记录（重命名/删除时用）。
-pub fn purge_adapted(adapt_root: &Path, stem: &str) {
+/// rel_dir 为该包相对 packs 根目录的目录（正斜杠，根目录为空串）。
+pub fn purge_adapted(adapt_root: &Path, rel_dir: &str, stem: &str) {
     let file_name = format!("{stem}{ADAPT_TAG}.wav");
+    let man_key = if rel_dir.is_empty() { file_name.clone() } else { format!("{rel_dir}/{file_name}") };
     let mut targets: Vec<PathBuf> = vec![adapt_root.to_path_buf()];
     if let Ok(rd) = fs::read_dir(adapt_root) {
         for e in rd.flatten() {
@@ -640,7 +646,7 @@ pub fn purge_adapted(adapt_root: &Path, stem: &str) {
         }
     }
     for dir in targets {
-        let f = dir.join(&file_name);
+        let f = if rel_dir.is_empty() { dir.join(&file_name) } else { dir.join(rel_dir).join(&file_name) };
         if f.is_file() {
             let _ = fs::remove_file(&f);
         }
@@ -648,7 +654,7 @@ pub fn purge_adapted(adapt_root: &Path, stem: &str) {
         if let Ok(txt) = fs::read_to_string(&man_path) {
             if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&txt) {
                 if let Some(map) = val.as_object_mut() {
-                    if map.remove(&file_name).is_some() {
+                    if map.remove(&man_key).is_some() {
                         if let Ok(out) = serde_json::to_string_pretty(&val) {
                             let _ = fs::write(&man_path, out);
                         }
@@ -657,6 +663,103 @@ pub fn purge_adapted(adapt_root: &Path, stem: &str) {
             }
         }
     }
+}
+
+/// 递归收集 packs 目录下的 wav（最多 6 层），返回 (相对目录, 路径)，按目录+文件名自然序。
+fn collect_wav_files(root: &Path) -> (Vec<(String, PathBuf)>, Vec<String>) {
+    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, PathBuf)>, errs: &mut Vec<String>) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            errs.push(format!("读取目录失败：{}", dir.display()));
+            return;
+        };
+        let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if p.is_dir() {
+                dirs.push((name, p));
+            } else if p.is_file()
+                && p.extension()
+                    .map(|x| x.to_string_lossy().eq_ignore_ascii_case("wav"))
+                    .unwrap_or(false)
+            {
+                files.push((name, p));
+            }
+        }
+        files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+        for (n, p) in files {
+            let _ = n;
+            out.push((rel.to_string(), p));
+        }
+        dirs.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+        for (n, p) in dirs {
+            let child_rel = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
+            walk(&p, &child_rel, depth + 1, out, errs);
+        }
+    }
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    if root.is_dir() {
+        walk(root, "", 0, &mut out, &mut errs);
+    }
+    (out, errs)
+}
+
+/// 侧栏目录项：packs 下的真实子文件夹 + 里面的语音包数量（递归统计）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirEntryDto {
+    pub name: String,
+    pub path: String,
+    pub count: usize,
+}
+
+fn count_wavs(dir: &Path, depth: usize) -> usize {
+    if depth > 6 {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    let mut n = 0usize;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            n += count_wavs(&p, depth + 1);
+        } else if p
+            .extension()
+            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("wav"))
+            .unwrap_or(false)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 列出 rel 目录下的直接子文件夹（自然序）。
+pub fn list_dirs(packs_root: &Path, rel: &str) -> Vec<DirEntryDto> {
+    let base = if rel.is_empty() { packs_root.to_path_buf() } else { packs_root.join(rel) };
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(&base) else { return out };
+    let mut names: Vec<(String, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() && !name.starts_with('.') {
+            names.push((name, p));
+        }
+    }
+    names.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    for (name, p) in names {
+        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        out.push(DirEntryDto { name, path, count: count_wavs(&p, 0) });
+    }
+    out
 }
 
 fn load_manifest(adapt_dir: &Path) -> BTreeMap<String, ManifestEntry> {
@@ -814,24 +917,17 @@ pub fn adapt_cache_ready(
     );
     let dir = adapt_root.join(params_key(&params));
     let man = load_manifest(&dir);
-    let Ok(rd) = fs::read_dir(packs_dir) else { return false };
-    for e in rd.flatten() {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
-        }
-        let is_wav = p
-            .extension()
-            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("wav"))
-            .unwrap_or(false);
-        if !is_wav {
-            continue;
-        }
+    if !packs_dir.is_dir() {
+        return false;
+    }
+    let (files, _errs) = collect_wav_files(packs_dir);
+    for (rel_dir, p) in files {
         let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
         let out_name = format!("{stem}{ADAPT_TAG}.wav");
-        let out_path = dir.join(&out_name);
+        let key = if rel_dir.is_empty() { out_name.clone() } else { format!("{rel_dir}/{out_name}") };
+        let out_path = if rel_dir.is_empty() { dir.join(&out_name) } else { dir.join(&rel_dir).join(&out_name) };
         let Ok(out_meta) = fs::metadata(&out_path) else { return false };
-        let Some(entry) = man.get(&out_name) else { return false };
+        let Some(entry) = man.get(&key) else { return false };
         if entry.params != params {
             return false;
         }
@@ -864,24 +960,8 @@ pub fn load_library(
         errs.push(format!("语音包目录不存在：{}", packs_dir.display()));
         return (packs, errs);
     }
-    let Ok(rd) = fs::read_dir(packs_dir) else {
-        errs.push(format!("无法读取语音包目录：{}", packs_dir.display()));
-        return (packs, errs);
-    };
-    let mut files: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .map(|e| e.to_string_lossy().to_lowercase() == "wav")
-                    .unwrap_or(false)
-        })
-        .collect();
-    files.sort_by(|a, b| {
-        let sa = a.file_name().unwrap_or_default().to_string_lossy();
-        let sb = b.file_name().unwrap_or_default().to_string_lossy();
-        natural_cmp(&sa, &sb)
-    });
+    let (files, walk_errs) = collect_wav_files(packs_dir);
+    errs.extend(walk_errs);
 
     let params = adapt_params(
         target_sr,
@@ -907,12 +987,12 @@ pub fn load_library(
     };
     let mut man_dirty = false;
 
-    for src in files {
-        let fname = src
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+    for (rel_dir, src) in files {
+        let fname = if rel_dir.is_empty() {
+            src.file_name().unwrap_or_default().to_string_lossy().to_string()
+        } else {
+            format!("{rel_dir}/{}", src.file_name().unwrap_or_default().to_string_lossy())
+        };
         let stem = src
             .file_stem()
             .unwrap_or_default()
@@ -921,13 +1001,17 @@ pub fn load_library(
 
         if adapt {
             let out_name = format!("{stem}{ADAPT_TAG}.wav");
-            let out_path = adapt_dir.join(&out_name);
+            // 适配结果按源相对目录镜像存放，避免不同子目录里的同名包互相覆盖
+            let out_key = if rel_dir.is_empty() { out_name.clone() } else { format!("{rel_dir}/{out_name}") };
+            let out_dir = if rel_dir.is_empty() { adapt_dir.clone() } else { adapt_dir.join(&rel_dir) };
+            let _ = fs::create_dir_all(&out_dir);
+            let out_path = out_dir.join(&out_name);
             let Ok(sha1) = sha1_hex(&src) else {
                 errs.push(format!("{fname}：计算哈希失败"));
                 continue;
             };
             let entry_opt = man
-                .get(&out_name)
+                .get(&out_key)
                 .filter(|e| out_path.is_file() && e.src_sha1 == sha1 && e.params == params)
                 .cloned();
 
@@ -964,7 +1048,7 @@ pub fn load_library(
                             src_sha1: sha1,
                             params: params.clone(),
                             src_file: fname.clone(),
-                            adapted_file: out_name.clone(),
+                            adapted_file: out_key.clone(),
                             orig_rms_dbfs: orig_rms.map(|v| (v * 100.0).round() / 100.0),
                             adapted_rms_dbfs: rms2.map(|v| (v * 100.0).round() / 100.0),
                             peak_dbfs: (db(peak2.max(1e-12)) * 100.0).round() / 100.0,
@@ -975,7 +1059,7 @@ pub fn load_library(
                             source_subtype: "PCM_16".into(),
                             no_voice: rms2.is_none(),
                         };
-                        man.insert(out_name.clone(), new_entry.clone());
+                        man.insert(out_key.clone(), new_entry.clone());
                         man_dirty = true;
                         new_entry
                     }
@@ -994,6 +1078,7 @@ pub fn load_library(
                         path: out_path,
                         source_path: src,
                         name: stem,
+                        rel_dir: rel_dir.clone(),
                         samples: data,
                         samplerate: target_sr,
                         duration_s: dur,
@@ -1032,6 +1117,7 @@ pub fn load_library(
                         path: src.clone(),
                         source_path: src,
                         name: stem,
+                        rel_dir: rel_dir.clone(),
                         samples: data,
                         samplerate: target_sr,
                         duration_s: dur,
@@ -1192,6 +1278,35 @@ pub struct ZipItemDto {
     pub supported: bool,
     pub reason: String,
     pub suggested_name: String,
+    /// ZIP 内子目录 → 导入后的相对子文件夹（最多 3 层；无子目录为空串）。
+    pub rel_dir: String,
+}
+
+/// ZIP 条目路径 → 相对子目录（最多 3 层摊平）。含 ..、绝对路径、盘符 → Err("路径非法")。
+pub fn zip_rel_dir(entry_name: &str) -> Result<String, String> {
+    let norm = entry_name.replace('\\', "/");
+    if norm.starts_with('/') {
+        return Err("路径非法".into());
+    }
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.iter().any(|s| *s == "..") {
+        return Err("路径非法".into());
+    }
+    if parts.len() <= 1 {
+        return Ok(String::new());
+    }
+    let dirs = &parts[..parts.len() - 1];
+    if dirs[0].contains(':') {
+        return Err("路径非法".into());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for seg in dirs.iter().take(3) {
+        let clean = sanitize_stem(seg);
+        if !clean.is_empty() && clean != "未命名" {
+            out.push(clean);
+        }
+    }
+    Ok(out.join("/"))
 }
 
 pub fn sanitize_stem(raw: &str) -> String {
@@ -1228,7 +1343,17 @@ pub fn zip_preview(zip_path: &Path) -> anyhow::Result<Vec<ZipItemDto>> {
             supported: false,
             reason: String::new(),
             suggested_name: sanitize_stem(&stem),
+            rel_dir: String::new(),
         };
+        match zip_rel_dir(&name) {
+            Ok(d) => item.rel_dir = d,
+            Err(e) => {
+                item.supported = false;
+                item.reason = e;
+                out.push(item);
+                continue;
+            }
+        }
         if !matches!(ext.as_str(), "wav" | "mp3" | "flac" | "ogg" | "m4a") {
             item.reason = format!("不支持的格式 .{ext}");
             out.push(item);

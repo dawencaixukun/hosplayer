@@ -40,6 +40,10 @@ pub struct SnapshotDto {
     pub preview_dur_s: Option<f64>,
     pub transitioning: bool,
     pub pack_idx: usize,
+    /// 侧栏当前所在目录（相对 packs 根，正斜杠；空串 = 根目录）。
+    pub cur_dir: String,
+    /// 当前目录下的子文件夹（自然序，带包数）。
+    pub dirs: Vec<packs::DirEntryDto>,
     pub packs: Vec<PackDto>,
     pub last_play: Option<PlayStats>,
     pub hotkeys: HotkeysConfig,
@@ -88,6 +92,7 @@ pub struct RuntimeState {
     pub packs: Vec<Pack>,
     pub load_errors: Vec<String>,
     pub pack_idx: usize,
+    pub cur_dir: String,
     pub applying_packs: bool,
     pub mode_on: bool,
     pub error: Option<String>,
@@ -190,6 +195,8 @@ impl SharedApp {
             preview_dur_s: if previewing { g.preview_dur_s } else { None },
             transitioning: g.transitioning,
             pack_idx: g.pack_idx,
+            cur_dir: g.cur_dir.clone(),
+            dirs: packs::list_dirs(&self.packs_dir(&g.cfg, &g.data_root), &g.cur_dir),
             packs: g.packs.iter().enumerate().map(|(i, p)| p.to_dto(i)).collect(),
             last_play: g.last_play.clone(),
             hotkeys: g.cfg.hotkeys.clone(),
@@ -308,12 +315,28 @@ impl SharedApp {
                 idx = pos;
             }
         }
+        let mut fell_back = false;
         {
             let mut g = self.inner.lock();
             g.packs = lib;
             g.load_errors = errs;
             g.pack_idx = idx;
             g.applying_packs = false;
+            // 当前目录被外部删除/改名：回退到最近一个仍存在的上级（最差回根）
+            if !g.cur_dir.is_empty() {
+                let pdir = self.packs_dir(&g.cfg, &g.data_root);
+                let mut cur = g.cur_dir.clone();
+                while !cur.is_empty() && !pdir.join(&cur).is_dir() {
+                    cur = cur.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
+                    fell_back = true;
+                }
+                g.cur_dir = cur;
+            }
+        }
+        if fell_back {
+            if let Some(h) = self.app_handle.lock().as_ref() {
+                let _ = h.emit("dir-fallback", &());
+            }
         }
         self.emit_state();
     }
@@ -952,11 +975,22 @@ impl SharedApp {
     pub fn step_pack(&self, delta: isize) {
         let (changed, stopped) = {
             let mut g = self.inner.lock();
-            if g.packs.is_empty() {
+            // 只在当前目录内的语音包里循环切
+            let scope: Vec<usize> = g
+                .packs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.rel_dir == g.cur_dir)
+                .map(|(i, _)| i)
+                .collect();
+            if scope.is_empty() {
                 (false, false)
             } else {
-                let len = g.packs.len() as isize;
-                let next = (g.pack_idx as isize + delta).rem_euclid(len) as usize;
+                let len = scope.len() as isize;
+                let next = match scope.iter().position(|&i| i == g.pack_idx) {
+                    Some(k) => scope[((k as isize + delta).rem_euclid(len)) as usize],
+                    None => if delta < 0 { scope[(len - 1) as usize] } else { scope[0] },
+                };
                 if next != g.pack_idx {
                     g.pack_idx = next;
                     let had_engine = g.engine.as_ref().map(|e| e.is_playing()).unwrap_or(false);
@@ -1140,7 +1174,11 @@ impl SharedApp {
             if let Some(st) = g.record_ticker_stop.take() {
                 st.store(true, Ordering::Relaxed);
             }
-            (g.recorder.take(), self.packs_dir(&g.cfg, &g.data_root))
+            let pdir = {
+                let base = self.packs_dir(&g.cfg, &g.data_root);
+                if g.cur_dir.is_empty() { base } else { base.join(&g.cur_dir) }
+            };
+            (g.recorder.take(), pdir)
         };
         let Some(rec) = rec_opt else {
             return Err("当前没有进行中的内录".into());
@@ -1340,6 +1378,45 @@ fn get_snapshot(state: tauri::State<'_, Arc<SharedApp>>) -> SnapshotDto {
     state.snapshot()
 }
 
+/// 规范化目录参数：去掉首尾斜杠、拒绝 .. 与盘符，统一正斜杠。
+fn clean_rel_dir(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.iter().any(|s| *s == ".." || s.contains(':')) {
+        return Err("目录非法".into());
+    }
+    Ok(parts.join("/"))
+}
+
+/// 进入某个目录（相对 packs 根；空串 = 根目录）。
+#[tauri::command]
+fn set_dir(state: tauri::State<'_, Arc<SharedApp>>, dir: String) -> Result<(), String> {
+    let clean = clean_rel_dir(&dir)?;
+    {
+        let mut g = state.inner.lock();
+        if !clean.is_empty() {
+            let pdir = state.packs_dir(&g.cfg, &g.data_root);
+            if !pdir.join(&clean).is_dir() {
+                return Err("目录不存在".into());
+            }
+        }
+        g.cur_dir = clean;
+    }
+    state.emit_state();
+    Ok(())
+}
+
+/// 返回上一级目录。
+#[tauri::command]
+fn dir_up(state: tauri::State<'_, Arc<SharedApp>>) {
+    {
+        let mut g = state.inner.lock();
+        let cur = g.cur_dir.clone();
+        g.cur_dir = cur.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
+    }
+    state.emit_state();
+}
+
 #[tauri::command]
 fn select_pack(state: tauri::State<'_, Arc<SharedApp>>, index: usize) {
     state.select_pack(index);
@@ -1433,7 +1510,8 @@ fn import_packs(state: tauri::State<'_, Arc<SharedApp>>) -> Result<Vec<String>, 
     };
     let pdir = {
         let g = state.inner.lock();
-        state.packs_dir(&g.cfg, &g.data_root)
+        let base = state.packs_dir(&g.cfg, &g.data_root);
+        if g.cur_dir.is_empty() { base } else { base.join(&g.cur_dir) }
     };
     let mut imported = Vec::new();
     let mut last_stem: Option<String> = None;
@@ -1456,7 +1534,9 @@ fn save_trim(
     let (src, pdir) = {
         let g = state.inner.lock();
         let p = g.packs.get(g.pack_idx).ok_or_else(|| "没有选中的语音包".to_string())?;
-        (p.source_path.clone(), state.packs_dir(&g.cfg, &g.data_root))
+        // 裁剪结果落在源包自己所在的目录
+        let dir = p.source_path.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| state.packs_dir(&g.cfg, &g.data_root));
+        (p.source_path.clone(), dir)
     };
     let (dst, dur) = packs::trim_wav_to_new(&src, &pdir, start_s, end_s, 6.0).map_err(|e| e.to_string())?;
     let stem = dst.file_stem().unwrap_or_default().to_string_lossy().to_string();
@@ -1748,7 +1828,8 @@ fn import_zip_batch(
 ) -> Result<Vec<ImportLineResult>, String> {
     let pdir = {
         let g = state.inner.lock();
-        state.packs_dir(&g.cfg, &g.data_root)
+        let base = state.packs_dir(&g.cfg, &g.data_root);
+        if g.cur_dir.is_empty() { base } else { base.join(&g.cur_dir) }
     };
     let zp = std::path::PathBuf::from(&zip_path);
     let mut results = Vec::new();
@@ -1760,7 +1841,16 @@ fn import_zip_batch(
             results.push(ImportLineResult { entry: entry.to_string(), ok: false, message: "条目或导入名为空".into() });
             continue;
         }
-        match packs::zip_import_entry(&zp, entry, name, &pdir) {
+        // ZIP 内子目录 → 在当前目录下按结构建子文件夹（最多 3 层；非法路径直接拒绝）
+        let rel = match packs::zip_rel_dir(entry) {
+            Ok(d) => d,
+            Err(e) => {
+                results.push(ImportLineResult { entry: entry.to_string(), ok: false, message: e });
+                continue;
+            }
+        };
+        let target_dir = if rel.is_empty() { pdir.clone() } else { pdir.join(&rel) };
+        match packs::zip_import_entry(&zp, entry, name, &target_dir) {
             Ok(dst) => {
                 last_stem = Some(dst.file_stem().unwrap_or_default().to_string_lossy().to_string());
                 results.push(ImportLineResult { entry: entry.to_string(), ok: true, message: dst.file_name().unwrap_or_default().to_string_lossy().to_string() });
@@ -1791,26 +1881,27 @@ fn rename_pack(
     if clean.is_empty() {
         return Err("名称不能为空".into());
     }
-    let (old_src, old_name, pdir, adir) = {
+    let (old_src, old_name, rel_dir, adir) = {
         let g = state.inner.lock();
         let p = g.packs.get(index).ok_or_else(|| "语音包不存在".to_string())?;
         (
             p.source_path.clone(),
             p.name.clone(),
-            state.packs_dir(&g.cfg, &g.data_root),
+            p.rel_dir.clone(),
             state.adapt_dir(&g.cfg, &g.data_root),
         )
     };
     if clean == old_name {
         return Ok(clean);
     }
-    let new_src = pdir.join(format!("{clean}.wav"));
+    // 重命名留在包自己所在的目录
+    let new_src = old_src.parent().map(|d| d.join(format!("{clean}.wav"))).unwrap_or_else(|| std::path::PathBuf::from(format!("{clean}.wav")));
     if new_src.exists() {
         return Err(format!("已存在同名语音包「{clean}」"));
     }
     std::fs::rename(&old_src, &new_src).map_err(|e| format!("重命名失败：{e}"))?;
     // 旧名字在所有档位缓存目录里的适配文件一并清掉
-    packs::purge_adapted(&adir, &old_name);
+    packs::purge_adapted(&adir, &rel_dir, &old_name);
     state.reload_packs(Some(clean.clone()));
     Ok(clean)
 }
@@ -1818,14 +1909,15 @@ fn rename_pack(
 #[tauri::command]
 fn delete_pack(state: tauri::State<'_, Arc<SharedApp>>, index: usize) -> Result<(), String> {
     state.stop_preview();
-    let (src, adapted, name, adir) = {
+    let (src, adapted, name, rel_dir, adir) = {
         let mut g = state.inner.lock();
-        let (src, adapted, name) = {
+        let (src, adapted, name, rel_dir) = {
             let p = g.packs.get(index).ok_or_else(|| "语音包不存在".to_string())?;
             (
                 p.source_path.clone(),
                 if p.adapted { Some(p.path.clone()) } else { None },
                 p.name.clone(),
+                p.rel_dir.clone(),
             )
         };
         if g.playing_pack.as_deref() == Some(name.as_str()) {
@@ -1835,7 +1927,7 @@ fn delete_pack(state: tauri::State<'_, Arc<SharedApp>>, index: usize) -> Result<
             g.playing_pack = None;
             g.playing_dur_s = None;
         }
-        (src, adapted, name, state.adapt_dir(&g.cfg, &g.data_root))
+        (src, adapted, name, rel_dir, state.adapt_dir(&g.cfg, &g.data_root))
     };
     if src.exists() {
         std::fs::remove_file(&src).map_err(|e| format!("删除失败：{e}"))?;
@@ -1846,7 +1938,7 @@ fn delete_pack(state: tauri::State<'_, Arc<SharedApp>>, index: usize) -> Result<
         }
     }
     // 这个包在所有档位缓存目录里的适配文件 + manifest 记录一并清掉
-    packs::purge_adapted(&adir, &name);
+    packs::purge_adapted(&adir, &rel_dir, &name);
     state.reload_packs(None);
     Ok(())
 }
@@ -1913,7 +2005,8 @@ fn extract_vocals_pack(
         let p = g.packs.get(index).ok_or_else(|| "语音包不存在".to_string())?;
         (
             p.source_path.clone(),
-            state.packs_dir(&g.cfg, &g.data_root),
+            // 产物落在源包所在目录
+            p.source_path.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| state.packs_dir(&g.cfg, &g.data_root)),
             g.data_root.clone(),
             p.name.clone(),
             g.cfg.ai_device.clone(),
@@ -1964,7 +2057,8 @@ fn dereverb_pack(
         let p = g.packs.get(index).ok_or_else(|| "语音包不存在".to_string())?;
         (
             p.source_path.clone(),
-            state.packs_dir(&g.cfg, &g.data_root),
+            // 产物落在源包所在目录
+            p.source_path.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| state.packs_dir(&g.cfg, &g.data_root)),
             g.data_root.clone(),
             p.name.clone(),
             g.cfg.ai_device.clone(),
@@ -2044,6 +2138,7 @@ pub fn run() {
             packs: Vec::new(),
             load_errors: Vec::new(),
             pack_idx: 0,
+            cur_dir: String::new(),
             applying_packs: false,
             mode_on: false,
             error: None,
@@ -2103,6 +2198,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            set_dir,
+            dir_up,
             select_pack,
             step_pack,
             toggle_mode,

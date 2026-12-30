@@ -47,8 +47,14 @@
         <!-- 左侧语音包清单 -->
         <aside class="sidebar">
           <div class="sidebar-head">
-            <span class="section-label">语音包 <span id="pack-count" class="count-num">0</span></span>
-            <button id="btn-refresh" class="icon-btn" title="刷新语音包列表" aria-label="刷新列表">
+            <button id="btn-dir-up" class="icon-btn hidden" title="返回上一级目录" aria-label="返回上一级">
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12.5 15L7.5 10l5-5" />
+              </svg>
+            </button>
+            <nav id="dir-crumbs" class="dir-crumbs" aria-label="目录路径"></nav>
+            <span id="pack-count" class="count-num">0</span>
+            <button id="btn-refresh" class="icon-btn" title="刷新当前目录" aria-label="刷新列表">
               <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6L16.5 7" />
                 <path d="M16.5 3.5V7H13" />
@@ -57,8 +63,19 @@
           </div>
           <div id="pack-list" class="pack-list" role="listbox" aria-label="语音包列表"></div>
           <div class="sidebar-foot">
-            <button id="btn-import" class="btn btn-ink">+ 导入</button>
-            <button id="btn-import-zip" class="btn btn-ghost" title="选择 ZIP 后先预览，规则命名、全选一键导入">ZIP 导入</button>
+            <div class="import-menu-wrap">
+              <button id="btn-import" class="btn btn-ink" aria-haspopup="menu" aria-expanded="false">+ 导入</button>
+              <div id="import-menu" class="import-menu hidden" role="menu" aria-label="导入方式">
+                <button class="import-menu-item" data-action="audio" role="menuitem" type="button">
+                  <span class="imi-title">音频文件</span>
+                  <span class="imi-desc">WAV / MP3，可多选</span>
+                </button>
+                <button class="import-menu-item" data-action="zip" role="menuitem" type="button">
+                  <span class="imi-title">ZIP 压缩包</span>
+                  <span class="imi-desc">先预览，命名确认后导入</span>
+                </button>
+              </div>
+            </div>
             <button id="btn-record" class="btn btn-record" title="直接录制系统内正在播放的声音（不经过麦克风）">
               <span class="rec-dot"></span>
               <span id="btn-record-label">内录</span>

@@ -313,6 +313,57 @@ function renderStatusPill(snap) {
   $('status-text').textContent = pillText;
 }
 
+// 目录面包屑：语音包 › 抖音 › 搞笑（当前段加粗不可点；超过 4 段中间折叠成 …）
+function renderDirCrumbs(curDir) {
+  const el = $('dir-crumbs');
+  const up = $('btn-dir-up');
+  if (!el) return;
+  const segs = curDir ? curDir.split('/').filter(Boolean) : [];
+  if (up) up.classList.toggle('hidden', segs.length === 0);
+  el.innerHTML = '';
+  const root = document.createElement('button');
+  root.type = 'button';
+  root.className = 'crumb' + (segs.length === 0 ? ' current' : '');
+  root.textContent = '语音包';
+  if (segs.length) root.addEventListener('click', () => invoke('set_dir', { dir: '' }).catch((e) => showToast(String(e), true)));
+  el.appendChild(root);
+  let items;
+  if (segs.length >= 4) {
+    const tail = segs.slice(-2).map((name, k) => ({
+      name,
+      path: segs.slice(0, segs.length - 2 + k + 1).join('/'),
+    }));
+    items = [{ ellipsis: true }, ...tail];
+  } else {
+    items = segs.map((name, i) => ({ name, path: segs.slice(0, i + 1).join('/') }));
+  }
+  items.forEach((it, idx) => {
+    const sep = document.createElement('span');
+    sep.className = 'crumb-sep';
+    sep.textContent = '›';
+    el.appendChild(sep);
+    if (it.ellipsis) {
+      const dots = document.createElement('span');
+      dots.className = 'crumb-ellipsis';
+      dots.textContent = '…';
+      el.appendChild(dots);
+      return;
+    }
+    const isCur = idx === items.length - 1;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'crumb' + (isCur ? ' current' : '');
+    b.textContent = it.name;
+    if (!isCur) b.addEventListener('click', () => invoke('set_dir', { dir: it.path }).catch((e) => showToast(String(e), true)));
+    el.appendChild(b);
+  });
+}
+
+// 当前目录的显示名（根目录 → 语音包根目录），用于导入完成提示
+function dirLabel(curDir) {
+  return curDir ? `${curDir.replace(/\//g, '/')}` : '语音包根目录';
+}
+
 function renderSnapshot(snap) {
   const prevIdx = state.snap?.pack_idx;
   state.snap = snap;
@@ -338,16 +389,48 @@ function renderSnapshot(snap) {
     btnMode.className = 'btn btn-secondary btn-sm';
   }
 
-  // 左侧列表（原地 diff，避免重建 DOM 破坏双击与滚动）
-  $('pack-count').textContent = snap.packs.length;
+  // 左侧目录视图：当前目录的子文件夹 + 只列当前目录的语音包（全局选中包不变）
+  const curDir = snap.cur_dir || '';
+  const dirs = snap.dirs || [];
+  const packsInDir = snap.packs.filter((p) => (p.dir || '') === curDir);
+  renderDirCrumbs(curDir);
+  $('pack-count').textContent = packsInDir.length;
   const listEl = $('pack-list');
-  const listSig = snap.packs
-    .map((p) => `${p.index}:${p.name}:${p.duration_s}:${p.adapted ? 1 : 0}:${p.short ? 1 : 0}`)
-    .join('|');
+  const listErrs = snap.load_errors || [];
+  const listSig = [
+    curDir,
+    dirs.map((d) => `${d.path}:${d.count}`).join(','),
+    packsInDir.map((p) => `${p.index}:${p.name}:${p.duration_s}:${p.adapted ? 1 : 0}:${p.short ? 1 : 0}`).join('|'),
+    listErrs.length ? `E:${listErrs.join('|')}` : '',
+  ].join('#');
   if (listSig !== state.packListSig) {
     state.packListSig = listSig;
     listEl.innerHTML = '';
-    snap.packs.forEach((p) => {
+    if (listErrs.length) {
+      const errBox = document.createElement('div');
+      errBox.className = 'pack-error';
+      errBox.textContent = `读取目录失败：${listErrs[0]}`;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'retry-link';
+      retry.textContent = '重试';
+      retry.addEventListener('click', () => invoke('refresh_packs'));
+      errBox.appendChild(retry);
+      listEl.appendChild(errBox);
+    }
+    dirs.forEach((d) => {
+      const row = document.createElement('div');
+      row.className = 'pack-folder';
+      row.setAttribute('role', 'option');
+      row.dataset.dir = d.path;
+      row.innerHTML = '<span class="pack-folder-icon">📁</span><span class="pack-folder-name"></span><span class="pack-folder-count"></span>';
+      row.querySelector('.pack-folder-name').textContent = d.name;
+      row.querySelector('.pack-folder-count').textContent = `${d.count} 个`;
+      // 单击即进入；不改当前选中包
+      row.addEventListener('click', () => invoke('set_dir', { dir: d.path }).catch((e) => showToast(String(e), true)));
+      listEl.appendChild(row);
+    });
+    packsInDir.forEach((p) => {
       const item = document.createElement('div');
       item.className = 'pack-item';
       item.dataset.idx = String(p.index);
@@ -371,6 +454,14 @@ function renderSnapshot(snap) {
       });
       listEl.appendChild(item);
     });
+    if (!dirs.length && !packsInDir.length && !listErrs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'pack-empty';
+      empty.textContent = curDir ? '这个目录里还没有语音包，点 + 导入 添加' : '还没有语音包，点 + 导入 添加';
+      listEl.appendChild(empty);
+    }
+    // 进入/换目录：滚动回顶部（0ms，不做转场）
+    listEl.scrollTop = 0;
   }
   listEl.querySelectorAll('.pack-item').forEach((el) => {
     const active = Number(el.dataset.idx) === snap.pack_idx;
@@ -382,8 +473,10 @@ function renderSnapshot(snap) {
   const pack = snap.packs[snap.pack_idx] || null;
   const hasPacks = snap.packs.length > 0;
   const canSend = hasPacks && snap.cable_ready && !snap.transitioning;
-  $('btn-prev').disabled = snap.packs.length <= 1;
-  $('btn-next').disabled = snap.packs.length <= 1;
+  // ‹ › 只在当前目录内循环；选中包不在本目录时页码显示 — / N
+  const dirPos = packsInDir.findIndex((p) => p.index === snap.pack_idx);
+  $('btn-prev').disabled = packsInDir.length <= 1;
+  $('btn-next').disabled = packsInDir.length <= 1;
   const btnPlay = $('btn-play');
   if (snap.playing) {
     btnPlay.disabled = false;
@@ -405,7 +498,9 @@ function renderSnapshot(snap) {
   $('btn-export-wav').disabled = !hasPacks;
 
   if (pack) {
-    $('hero-index').textContent = `${snap.pack_idx + 1} / ${snap.packs.length}`;
+    $('hero-index').textContent = dirPos >= 0
+      ? `${dirPos + 1} / ${packsInDir.length}`
+      : `— / ${packsInDir.length}`;
     $('hero-name').textContent = pack.name;
     const meta = [`${pack.duration_s.toFixed(2)}s`];
     if (pack.adapted) meta.push('已适配微信');
@@ -539,7 +634,17 @@ function renderZipList() {
     inp.type = 'text'; inp.className = 'zip-name-input'; inp.dataset.idx = String(i);
     inp.value = it.suggested_name || ''; inp.disabled = !it.supported || state.zipImporting; inp.title = it.file_name;
     const res = document.createElement('span'); res.className = 'zip-result'; res.id = `zip-result-${i}`;
-    row.append(chk, meta, inp, res); list.appendChild(row);
+    if (it.rel_dir) {
+      // ZIP 内子目录 → 导入后落在当前目录下的这个子文件夹里
+      const tag = document.createElement('span');
+      tag.className = 'zip-path-tag';
+      tag.textContent = `${it.rel_dir}/`;
+      tag.title = `将导入到子文件夹：${it.rel_dir}/`;
+      row.append(chk, meta, tag, inp, res);
+    } else {
+      row.append(chk, meta, inp, res);
+    }
+    list.appendChild(row);
   });
   syncZipCount();
 }
@@ -1463,14 +1568,70 @@ $('btn-record').addEventListener('click', toggleRecord);
 $('btn-rec-stop').addEventListener('click', stopAndSaveRecord);
 $('btn-rec-cancel').addEventListener('click', cancelRecord);
 
-$('btn-import').addEventListener('click', async () => {
+// ── 「+ 导入」二级菜单：音频文件 / ZIP 压缩包（向上展开，点外部/Esc 关闭，↑↓ 选择、Enter 触发）──
+const importMenu = $('import-menu');
+const btnImport = $('btn-import');
+let importMenuOpen = false;
+function setImportMenu(open) {
+  if (!importMenu) return;
+  importMenuOpen = open;
+  importMenu.classList.toggle('hidden', !open);
+  btnImport.setAttribute('aria-expanded', String(open));
+  if (open) {
+    const first = importMenu.querySelector('.import-menu-item');
+    if (first) setTimeout(() => first.focus(), 0);
+  }
+}
+btnImport?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (state.recording) return;
+  setImportMenu(!importMenuOpen);
+});
+document.addEventListener('click', (e) => {
+  if (importMenuOpen && !e.target.closest('.import-menu-wrap')) setImportMenu(false);
+});
+document.addEventListener('keydown', (e) => {
+  if (!importMenuOpen) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    setImportMenu(false);
+    btnImport?.focus();
+    return;
+  }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const items = [...importMenu.querySelectorAll('.import-menu-item')];
+    const i = items.indexOf(document.activeElement);
+    const next = e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length;
+    items[next]?.focus();
+  }
+});
+async function runImportAudio() {
+  setImportMenu(false);
   try {
     const added = await invoke('import_packs');
-    if (added && added.length) showToast(`已导入 ${added.length} 个语音包`);
+    if (added && added.length) showToast(`已导入 ${added.length} 个到「${dirLabel(state.snap?.cur_dir || '')}」`);
   } catch (e) {
     showToast(`导入失败：${e}`, true);
   }
+}
+async function runImportZip() {
+  setImportMenu(false);
+  try {
+    const preview = await invoke('preview_zip_import');
+    if (!preview) return;
+    if (!preview.items?.length) { showToast('ZIP 里没有可导入的音频'); return; }
+    openZipModal(preview);
+  } catch (e) { showToast(String(e), true); }
+}
+importMenu?.querySelectorAll('.import-menu-item').forEach((it) => {
+  it.addEventListener('click', () => {
+    if (it.dataset.action === 'audio') runImportAudio();
+    else if (it.dataset.action === 'zip') runImportZip();
+    else setImportMenu(false);
+  });
 });
+$('btn-dir-up')?.addEventListener('click', () => invoke('dir_up').catch((e) => showToast(String(e), true)));
 $('btn-trim-preview').addEventListener('click', async () => {
   try {
     await invoke('preview_slice', { startS: state.trimStart, endS: state.trimEnd });
@@ -1625,6 +1786,9 @@ async function boot() {
       updateProgressUI();
     }
   });
+  await listen('dir-fallback', () => {
+    showToast('原目录不存在，已回到上一级');
+  });
   await listen('play-stopped', () => {
     stopProgressLoop();
     state.doneFlashUntil = 0;
@@ -1690,14 +1854,6 @@ $('btn-reset-model-source')?.addEventListener('click', async () => {
   try { await invoke('reset_model_sources'); showToast('下载源已重置为官方源'); }
   catch (e) { showToast(String(e), true); }
 });
-$('btn-import-zip')?.addEventListener('click', async () => {
-  try {
-    const preview = await invoke('preview_zip_import');
-    if (!preview) return;
-    if (!preview.items?.length) { showToast('ZIP 里没有可导入的音频'); return; }
-    openZipModal(preview);
-  } catch (e) { showToast(String(e), true); }
-});
 $('zip-select-all')?.addEventListener('change', (e) => {
   document.querySelectorAll('.zip-check').forEach((c) => { if (!c.disabled) c.checked = e.target.checked; });
   syncZipCount();
@@ -1711,7 +1867,7 @@ $('btn-zip-import')?.addEventListener('click', async () => {
     if (!c.checked || c.disabled) return;
     const i = Number(c.dataset.idx); const it = preview.items[i];
     const nameInput = document.querySelector(`.zip-name-input[data-idx="${i}"]`);
-    picked.push({ entry: it.entry, import_name: (nameInput?.value || '').trim() || it.suggested_name || '' });
+    picked.push({ entry: it.entry, import_name: (nameInput?.value || '').trim() || it.suggested_name || '', rel_dir: it.rel_dir || '' });
   });
   if (!picked.length) { showToast('至少勾选一个文件', true); return; }
   state.zipImporting = true; syncZipCount();
@@ -1728,7 +1884,8 @@ $('btn-zip-import')?.addEventListener('click', async () => {
       }
       if (r.ok) okCount += 1;
     }
-    showToast(`导入完成：成功 ${okCount} / 共 ${picked.length} 个`);
+    const hasSub = picked.some((p) => (p.rel_dir || '') !== '');
+    showToast(`已导入 ${okCount} 个到「${dirLabel(state.snap?.cur_dir || '')}」${hasSub ? '（含子文件夹）' : ''}`);
   } catch (e) {
     showToast(`导入失败：${e}`, true);
   } finally {
