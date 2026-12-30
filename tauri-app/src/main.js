@@ -315,7 +315,12 @@ function renderStatusPill(snap) {
 
 // 目录面包屑：语音包 › 抖音 › 搞笑（当前段加粗不可点；超过 4 段中间折叠成 …，… 可点开被折叠的段）
 let crumbMenuEl = null;
+let crumbMenuBtn = null;
 function closeCrumbMenu() {
+  if (crumbMenuBtn) {
+    crumbMenuBtn.removeAttribute('aria-expanded');
+    crumbMenuBtn = null;
+  }
   if (crumbMenuEl) {
     crumbMenuEl.remove();
     crumbMenuEl = null;
@@ -330,9 +335,10 @@ document.addEventListener('keydown', (e) => {
     closeCrumbMenu();
   }
 });
-// fixed 定位的菜单：窗口缩放或列表滚动时跟按钮脱位，直接关掉
+// fixed 定位的菜单：窗口缩放 / 列表滚动 / 失焦时跟按钮脱位，直接关掉
 window.addEventListener('resize', closeCrumbMenu);
 window.addEventListener('scroll', closeCrumbMenu, true);
+window.addEventListener('blur', closeCrumbMenu);
 function renderDirCrumbs(curDir) {
   const el = $('dir-crumbs');
   const up = $('btn-dir-up');
@@ -393,12 +399,28 @@ function renderDirCrumbs(curDir) {
           menu.appendChild(b);
         });
         // 菜单必须挂到 body：.dir-crumbs 为 nowrap 截断设了 overflow:hidden，挂在里面会被裁掉
-        const rect = dots.getBoundingClientRect();
-        menu.style.position = 'fixed';
-        menu.style.left = `${Math.max(8, Math.round(rect.left))}px`;
-        menu.style.top = `${Math.round(rect.bottom + 4)}px`;
         document.body.appendChild(menu);
+        // 挂上去后量一次尺寸再定位：右边放不下就内收，下面放不下就翻到按钮上方
+        const rect = dots.getBoundingClientRect();
+        const mw = menu.offsetWidth || 120;
+        const mh = menu.offsetHeight || 0;
+        const vw = window.innerWidth || 1024;
+        const vh = window.innerHeight || 768;
+        let left = rect.left;
+        let top = rect.bottom + 4;
+        let origin = 'top left';
+        if (left + mw > vw - 8) left = Math.max(8, vw - mw - 8);
+        if (top + mh > vh - 8) {
+          top = Math.max(8, rect.top - mh - 4);
+          origin = 'bottom left';
+        }
+        menu.style.position = 'fixed';
+        menu.style.left = `${Math.round(left)}px`;
+        menu.style.top = `${Math.round(top)}px`;
+        menu.style.transformOrigin = origin;
         crumbMenuEl = menu;
+        crumbMenuBtn = dots;
+        dots.setAttribute('aria-expanded', 'true');
       });
       el.appendChild(dots);
       return;
