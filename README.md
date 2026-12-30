@@ -50,9 +50,6 @@ ACCEPTANCE.md         验收记录
 - 源码：`tauri-app/`（Tauri 2 + Rust，前端 + 后端）
 - `models/`：模型权重（Git LFS 存放，克隆前需 `git lfs install`），见下表
 - 根目录 `onnxruntime.dll` / `DirectML.dll` / `onnxruntime_providers_shared.dll`：推理运行库
-- 根目录 `hosplayer.exe`：打包好的桌面端（Release 里也有同一份）
-- `douyin-audio-test-*.apk`：安卓录音采集测试包（arm64 / x86_64）
-- `e2e_report.json` / `loopback_report.json`：实测数据
 - `tools/vad_eval/`、`hossplayer-design/`、`ACCEPTANCE.md`
 
 模型一览（`models/`）：
@@ -62,7 +59,9 @@ ACCEPTANCE.md         验收记录
 | `Kim_Vocal_2.onnx` | 约 64MB | 人声提取 |
 | `UVR-DeEcho-DeReverb.onnx` | 约 213MB | 去回响 |
 
-语音包不上传：`packs/`、`adapted/`（语音包与适配版）、`*.wav`。另外 `logs/`、`state.json`、`config.json`、`node_modules/`、`target/` 是本机运行时产生的，也不入库。
+源码仓库只放源码：exe 走 [Releases](https://github.com/dawencaixukun/hosplayer/releases)，APK 还没完善、暂不发布。
+
+不上传：`packs/`、`adapted/`（语音包与适配版）、`*.wav`、`*.exe`、`*.apk`、`*_report.json`、`logs/`、`state.json`、`config.json`、`node_modules/`、`target/`。
 
 ## 注意
 

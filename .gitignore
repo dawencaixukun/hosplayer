@@ -6,6 +6,12 @@ outputs/
 *.mp3
 *.m4a
 
+# --- 构建产物 / 测试输出：不进源码仓库（exe 走 Release，APK 等完善后另发）---
+*.exe
+*.apk
+*.zip
+*_report.json
+
 # --- 本地运行态（各自机器不一样）---
 logs/
 state.json
