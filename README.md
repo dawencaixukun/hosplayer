@@ -61,7 +61,7 @@ ACCEPTANCE.md         验收记录
 
 源码仓库只放源码：exe 走 [Releases](https://github.com/dawencaixukun/hosplayer/releases)，APK 还没完善、暂不发布。
 
-不上传：`packs/`、`adapted/`（语音包与适配版）、`*.wav`、`*.exe`、`*.apk`、`*_report.json`、`logs/`、`state.json`、`config.json`、`node_modules/`、`target/`。
+语音包（`packs/`、`adapted/`）不上传。
 
 ## 注意
 
