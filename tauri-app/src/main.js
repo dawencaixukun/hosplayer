@@ -472,7 +472,8 @@ function renderSnapshot(snap) {
   renderDirCrumbs(curDir);
   $('pack-count').textContent = packsInDir.length;
   const listEl = $('pack-list');
-  const listErrs = snap.load_errors || [];
+  // 读不了的子目录（后端只给相对路径，文案这里统一拼一次）
+  const listErrs = snap.dir_errors || [];
   const listSig = [
     curDir,
     dirs.map((d) => `${d.path}:${d.count}`).join(','),
@@ -485,12 +486,27 @@ function renderSnapshot(snap) {
     if (listErrs.length) {
       const errBox = document.createElement('div');
       errBox.className = 'pack-error';
-      errBox.textContent = `读取目录失败：${listErrs[0]}`;
+      const badDir = listErrs[0] ? `${listErrs[0]} 子目录` : '语音包根目录';
+      errBox.textContent = `读取目录失败：${badDir} 没有读取权限或已被移动`;
       const retry = document.createElement('button');
       retry.type = 'button';
       retry.className = 'retry-link';
       retry.textContent = '重试';
-      retry.addEventListener('click', () => invoke('refresh_packs'));
+      retry.addEventListener('click', async () => {
+        if (retry.disabled) return;
+        retry.disabled = true;
+        retry.textContent = '正在重试…';
+        let next = null;
+        try {
+          next = await invoke('refresh_packs');
+        } catch (_) { /* 刷新失败也照常重绘 */ }
+        if (next && Array.isArray(next.dir_errors) && next.dir_errors.length) {
+          showToast('仍然无法读取该目录，请检查权限', true);
+        }
+        // 无论成功失败都强制重绘一次：权限没改回来时按钮也恢复可点、有回执，别看着像死的
+        state.packListSig = '';
+        renderSnapshot(next || state.snap);
+      });
       errBox.appendChild(retry);
       listEl.appendChild(errBox);
     }

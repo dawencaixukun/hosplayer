@@ -672,7 +672,8 @@ fn collect_wav_files(root: &Path) -> (Vec<(String, PathBuf)>, Vec<String>) {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else {
-            errs.push(format!("读取目录失败：{}", dir.display()));
+            // 只记相对路径（根目录为空串），文案由前端统一拼
+            errs.push(rel.to_string());
             return;
         };
         let mut dirs: Vec<(String, PathBuf)> = Vec::new();
@@ -967,15 +968,15 @@ pub fn load_library(
     lowpass_hz: f64,
     highpass_hz: f64,
     transition_hz: f64,
-) -> (Vec<Pack>, Vec<String>) {
+) -> (Vec<Pack>, Vec<String>, Vec<String>) {
     let mut packs = Vec::new();
     let mut errs = Vec::new();
     if !packs_dir.is_dir() {
         errs.push(format!("语音包目录不存在：{}", packs_dir.display()));
-        return (packs, errs);
+        return (packs, errs, Vec::new());
     }
-    let (files, walk_errs) = collect_wav_files(packs_dir);
-    errs.extend(walk_errs);
+    // dir_errs：读不了的子目录相对路径（供侧栏提示 + 重试）；file_errs：单个包解码/写入问题
+    let (files, dir_errs) = collect_wav_files(packs_dir);
 
     let params = adapt_params(
         target_sr,
@@ -1160,7 +1161,7 @@ pub fn load_library(
     if adapt {
         prune_adapt_caches(&adapt_root, &key);
     }
-    (packs, errs)
+    (packs, errs, dir_errs)
 }
 
 /// 读取单声道归一化波形柱峰值数组（用于波形剪辑器）。

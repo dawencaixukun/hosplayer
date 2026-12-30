@@ -69,6 +69,8 @@ pub struct SnapshotDto {
     pub record_device: Option<String>,
     pub data_root: String,
     pub load_errors: Vec<String>,
+    /// 读不了的子目录（相对 packs 根的路径，根目录为空串）；侧栏据此显示红字+重试。
+    pub dir_errors: Vec<String>,
     /// 通用模型外置下载契约：设置页模型区逐行读这组数据（含 ready/downloading/current_source/error）。
     pub models: Vec<modeldl::ModelDto>,
     /// 下载源列表：官方源置顶（不可删）+ 自定义备源。
@@ -91,6 +93,7 @@ pub struct RuntimeState {
     pub cfg: AppConfig,
     pub packs: Vec<Pack>,
     pub load_errors: Vec<String>,
+    pub dir_errors: Vec<String>,
     pub pack_idx: usize,
     pub cur_dir: String,
     pub applying_packs: bool,
@@ -221,6 +224,7 @@ impl SharedApp {
             record_device: g.recorder.as_ref().map(|r| r.device_name().to_string()),
             data_root: g.data_root.display().to_string(),
             load_errors: g.load_errors.clone(),
+            dir_errors: g.dir_errors.clone(),
         }
     }
 
@@ -292,7 +296,7 @@ impl SharedApp {
                 old,
             )
         };
-        let (lib, errs) = packs::load_library(
+        let (lib, errs, dir_errs) = packs::load_library(
             &pdir,
             &adir,
             cfg.cable_rate,
@@ -320,6 +324,7 @@ impl SharedApp {
             let mut g = self.inner.lock();
             g.packs = lib;
             g.load_errors = errs;
+            g.dir_errors = dir_errs;
             g.pack_idx = idx;
             g.applying_packs = false;
             // 当前目录被外部删除/改名：回退到最近一个仍存在的上级（最差回根）
@@ -1476,8 +1481,9 @@ fn preview_slice(
 }
 
 #[tauri::command]
-fn refresh_packs(state: tauri::State<'_, Arc<SharedApp>>) {
+fn refresh_packs(state: tauri::State<'_, Arc<SharedApp>>) -> SnapshotDto {
     state.reload_packs(None);
+    state.snapshot()
 }
 
 #[tauri::command]
@@ -2134,6 +2140,7 @@ pub fn run() {
             cfg,
             packs: Vec::new(),
             load_errors: Vec::new(),
+            dir_errors: Vec::new(),
             pack_idx: 0,
             cur_dir: String::new(),
             applying_packs: false,
