@@ -1645,6 +1645,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hosplayer"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "cpal",
+ "hex",
+ "hound",
+ "ort",
+ "parking_lot",
+ "rfd",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "symphonia",
+ "tauri",
+ "tauri-build",
+ "windows 0.58.0",
+ "zip",
+]
+
+[[package]]
 name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4741,30 +4765,6 @@ dependencies = [
  "thiserror 2.0.27",
  "windows 0.62.2",
  "windows-core 0.62.2",
-]
-
-[[package]]
-name = "wechat-voicepack"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "cpal",
- "hex",
- "hound",
- "ort",
- "parking_lot",
- "rfd",
- "rustfft",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "symphonia",
- "tauri",
- "tauri-build",
- "windows 0.58.0",
- "zip",
 ]
 
 [[package]]

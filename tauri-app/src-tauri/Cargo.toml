@@ -1,11 +1,11 @@
 [package]
-name = "wechat-voicepack"
+name = "hosplayer"
 version = "1.0.0"
 edition = "2021"
-description = "微信语音包替换工具（Rust + Tauri 2 + VB-Cable 虚拟声卡）"
+description = "hosplayer — 微信语音包替换工具（Rust + Tauri 2 + VB-Cable 虚拟声卡）"
 
 [lib]
-name = "wechat_voicepack_lib"
+name = "hosplayer_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

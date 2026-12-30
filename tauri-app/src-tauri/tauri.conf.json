@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "微信语音包",
+  "productName": "hosplayer",
   "version": "1.0.0",
-  "identifier": "com.local.wechat-voicepack",
+  "identifier": "com.local.hosplayer",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "微信语音包",
+        "title": "hosplayer",
         "width": 900,
         "height": 600,
         "minWidth": 760,

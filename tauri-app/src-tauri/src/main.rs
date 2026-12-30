@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    wechat_voicepack_lib::run()
+    hosplayer_lib::run()
 }

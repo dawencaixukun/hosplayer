@@ -232,7 +232,7 @@ pub fn show_toast(title: String, subtitle: String, tone: ToastTone) {
         .name("vp-toast".into())
         .spawn(move || unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let class_name = wide("WechatVoicepackToastWnd");
+            let class_name = wide("HosplayerToastWnd");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst.into(),
