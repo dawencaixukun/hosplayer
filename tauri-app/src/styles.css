@@ -1005,6 +1005,17 @@ input {
   border-top: 1px solid var(--divider);
 }
 
+/* 响度档位那一行：标题说明在上、档位按钮和滑杆在下，避免被 flex 横排挤成一列竖字 */
+.setting-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.setting-row-stack .segmented {
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+
 .setting-copy {
   min-width: 0;
   flex: 1;
