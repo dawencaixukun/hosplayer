@@ -39,6 +39,10 @@ const state = {
   zipPreview: null,
   zipImporting: false,
   scrubbing: false,
+  scrubRatio: null,
+  scrubOriginRatio: null,
+  scrubSettling: false,
+  scrubKeyTimer: null,
   pendingSeekRatio: null,
 };
 
@@ -160,6 +164,11 @@ function stopProgressLoop() {
   state.playActiveKind = '';
   state.playheadRatio = null;
   state.pendingSeekRatio = null;
+  state.scrubbing = false;
+  state.scrubRatio = null;
+  state.scrubOriginRatio = null;
+  state.scrubSettling = false;
+  clearTimeout(state.scrubKeyTimer);
   const fill = $('progress-fill');
   if (fill && !state.recording) fill.style.width = '0%';
   drawWaveform();
@@ -216,12 +225,19 @@ function updateProgressUI() {
   const isDone = performance.now() < state.doneFlashUntil;
   if (state.playStartedAt && state.playTotalMs > 0) {
     const elapsed = performance.now() - state.playStartedAt;
-    const ratio = Math.min(Math.max(elapsed / state.playTotalMs, 0), 1);
+    const liveRatio = Math.min(Math.max(elapsed / state.playTotalMs, 0), 1);
+    const scrubbing = state.scrubbing && state.scrubRatio != null;
+    const ratio = scrubbing ? state.scrubRatio : liveRatio;
+    const totalS = state.playTotalMs / 1000;
     const remain = Math.max((state.playTotalMs - elapsed) / 1000, 0);
-    strip.className = 'progress-strip playing';
+    strip.className = 'progress-strip playing'
+      + (scrubbing ? ' scrubbing' : '')
+      + (state.scrubSettling ? ' settling' : '');
     fill.style.width = `${(ratio * 100).toFixed(1)}%`;
     label.textContent = state.playActiveLabel || `正在播放 ${snap?.playing_pack || ''}`;
-    timeEl.textContent = `剩余 ${remain.toFixed(1)}s`;
+    timeEl.textContent = scrubbing
+      ? `${(ratio * totalS).toFixed(1)}s / ${totalS.toFixed(1)}s`
+      : `剩余 ${remain.toFixed(1)}s`;
     playStop.classList.remove('hidden');
     if (state.playActiveKind === 'slice' && state.waveform?.duration_s > 0) {
       const t = state.trimStart + ratio * (state.trimEnd - state.trimStart);
@@ -691,6 +707,12 @@ window.addEventListener('contextmenu', (e) => {
 });
 
 window.addEventListener('keydown', async (e) => {
+  // 拖动进度条过程中按 Esc：回到原处，等于没拖过
+  if (e.key === 'Escape' && state.scrubbing) {
+    e.preventDefault();
+    cancelScrub();
+    return;
+  }
   if (state.capturingAction) {
     e.preventDefault();
     e.stopPropagation();
@@ -953,6 +975,22 @@ function drawWaveform() {
     const px = x0 + Math.min(Math.max(state.playheadRatio, 0), 1) * (x1 - x0);
     ctx.fillStyle = '#18181b';
     ctx.fillRect(px - 1, topY - 8, 2, botY - topY + 14);
+    if (state.scrubbing) {
+      // 拖动中在扫线上方显示秒数标签
+      const lbl = `${(Math.min(Math.max(state.playheadRatio, 0), 1) * dur).toFixed(1)}s`;
+      ctx.font = '600 10px "Microsoft YaHei UI", system-ui, sans-serif';
+      const tw = ctx.measureText(lbl).width;
+      const bx = Math.min(Math.max(px - tw / 2 - 5, x0), Math.max(x1 - tw - 10, x0));
+      ctx.fillStyle = '#18181b';
+      ctx.beginPath();
+      ctx.roundRect(bx, 4, tw + 10, 16, 8);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lbl, bx + 5, 12.5);
+      ctx.textBaseline = 'alphabetic';
+    }
   }
 
   const stepS = dur <= 3 ? 0.5 : dur <= 10 ? 1 : dur <= 25 ? 2 : 5;
@@ -1097,13 +1135,57 @@ function ratioFromProgressEvent(e) {
   return Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 0.995);
 }
 
-function applyProgressScrub(ratio) {
+// 拖动期间：先暂停声音，只让进度条/波形跟着鼠标走；松手才真正跳转继续播
+function currentPlayRatio() {
+  if (!(state.playStartedAt && state.playTotalMs > 0)) return 0;
+  const el = Math.min(Math.max(performance.now() - state.playStartedAt, 0), state.playTotalMs);
+  return el / state.playTotalMs;
+}
+
+// 进入拖动：先静音停住声音（不动位置），只让进度条/波形跟着指针走
+function beginScrub(ratio) {
+  if (state.scrubbing) return;
+  state.scrubOriginRatio = currentPlayRatio();
+  state.scrubRatio = ratio != null ? ratio : state.scrubOriginRatio;
+  state.scrubbing = true;
+  state.scrubSettling = false;
+  invoke('set_playback_paused', { paused: true }).catch(() => {});
+  updateProgressUI();
+}
+
+async function applyScrubResult(r, settle) {
+  clearTimeout(state.scrubKeyTimer);
+  state.scrubbing = false;
+  state.scrubRatio = null;
+  state.scrubOriginRatio = null;
   if (state.playStartedAt && state.playTotalMs > 0) {
-    state.playStartedAt = performance.now() - ratio * state.playTotalMs;
-    state.playheadRatio = ratio;
-    updateProgressUI();
-    invoke('seek_playback', { ratio });
+    state.playStartedAt = performance.now() - r * state.playTotalMs;
+    state.scrubSettling = settle;
+    if (settle) setTimeout(() => { state.scrubSettling = false; updateProgressUI(); }, 150);
+    try {
+      await invoke('seek_playback', { ratio: r });
+    } catch (_) { /* 播放已停则忽略 */ }
+    try {
+      await invoke('set_playback_paused', { paused: false });
+    } catch (_) { /* ignore */ }
+  } else {
+    invoke('set_playback_paused', { paused: false }).catch(() => {});
   }
+  updateProgressUI();
+}
+
+// 松手/回车：跳到落点，原来在播就从落点接着放
+function commitScrub() {
+  if (!state.scrubbing) return;
+  const r = state.scrubRatio != null ? state.scrubRatio : (state.scrubOriginRatio ?? 0);
+  return applyScrubResult(r, true);
+}
+
+// Esc / 拖出窗口外松手：回到原处，等于没拖过
+function cancelScrub() {
+  if (!state.scrubbing) return;
+  const r = state.scrubOriginRatio != null ? state.scrubOriginRatio : 0;
+  return applyScrubResult(r, false);
 }
 
 progressStrip.addEventListener('pointerdown', (e) => {
@@ -1112,11 +1194,10 @@ progressStrip.addEventListener('pointerdown', (e) => {
   if (!state.snap?.packs?.length) return;
   const r = ratioFromProgressEvent(e);
   if (state.playStartedAt && state.playTotalMs > 0) {
-    state.scrubbing = true;
     progressStrip.setPointerCapture(e.pointerId);
-    applyProgressScrub(r);
+    beginScrub(r);
   } else if (state.snap?.cable_ready) {
-    // 空闲时点击进度条任意位置，直接从该位置开始播放
+    // 空闲时点击进度条任意位置，直接从该位置开始播放（老行为不变）
     state.pendingSeekRatio = r;
     invoke('play_from_ratio', { ratio: r });
   }
@@ -1124,14 +1205,41 @@ progressStrip.addEventListener('pointerdown', (e) => {
 
 progressStrip.addEventListener('pointermove', (e) => {
   if (!state.scrubbing) return;
-  applyProgressScrub(ratioFromProgressEvent(e));
+  state.scrubRatio = ratioFromProgressEvent(e);
+  updateProgressUI();
 });
 
-progressStrip.addEventListener('pointerup', () => {
-  state.scrubbing = false;
+progressStrip.addEventListener('pointerup', (e) => {
+  if (!state.scrubbing) return;
+  // 松手在进度条外（含拖出窗口）按原处处理
+  const rect = progressStrip.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right) {
+    cancelScrub();
+  } else {
+    state.scrubRatio = ratioFromProgressEvent(e);
+    commitScrub();
+  }
 });
-progressStrip.addEventListener('pointercancel', () => {
-  state.scrubbing = false;
+progressStrip.addEventListener('pointercancel', () => { cancelScrub(); });
+
+// 键盘可达性：聚焦后 ←/→ ±1s，Shift ±5s；同样先静音，停键 450ms 后落到落点
+progressStrip.addEventListener('keydown', (e) => {
+  if (state.recording) return;
+  if (!(state.playStartedAt && state.playTotalMs > 0)) return;
+  if (e.key === 'Enter' && state.scrubbing) {
+    e.preventDefault();
+    commitScrub();
+    return;
+  }
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  e.preventDefault();
+  if (!state.scrubbing) beginScrub(currentPlayRatio());
+  const stepS = e.shiftKey ? 5 : 1;
+  const delta = (e.key === 'ArrowRight' ? stepS : -stepS) / (state.playTotalMs / 1000);
+  state.scrubRatio = Math.min(Math.max((state.scrubRatio ?? 0) + delta, 0), 0.995);
+  updateProgressUI();
+  clearTimeout(state.scrubKeyTimer);
+  state.scrubKeyTimer = setTimeout(() => { commitScrub(); }, 450);
 });
 $('btn-refresh').addEventListener('click', async () => {
   await invoke('refresh_packs');

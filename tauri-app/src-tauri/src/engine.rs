@@ -25,6 +25,7 @@ struct ActiveSlot {
     trigger: Instant,
     first_frame: Option<Instant>,
     pre_roll_ms: f64,
+    paused_at: Option<Instant>,
 }
 
 fn find_device(cable_only: bool) -> Option<Device> {
@@ -114,6 +115,7 @@ pub struct AudioEngine {
     stream: Option<Stream>,
     slot: Arc<Mutex<Option<ActiveSlot>>>,
     playing: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     pub device_name: String,
     pub samplerate: u32,
     pub pre_roll_ms: f64,
@@ -158,10 +160,12 @@ impl AudioEngine {
         let actual_sr = cfg.sample_rate.0;
         let slot: Arc<Mutex<Option<ActiveSlot>>> = Arc::new(Mutex::new(None));
         let playing = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let underflows = Arc::new(AtomicU64::new(0));
 
         let slot_cb = slot.clone();
         let play_cb = playing.clone();
+        let paused_cb = paused.clone();
         let uf_err = underflows.clone();
         let err_fn = move |err: cpal::StreamError| {
             let s = err.to_string().to_lowercase();
@@ -182,6 +186,11 @@ impl AudioEngine {
                             let mut guard = slot_cb.lock();
                             let frames = data.len() / out_ch;
                             if let Some(active) = guard.as_mut() {
+                                if paused_cb.load(Ordering::Relaxed) {
+                                    for s in data.iter_mut() {
+                                        *s = ($conv)(0.0);
+                                    }
+                                } else {
                                 if active.first_frame.is_none() {
                                     active.first_frame = Some(now);
                                 }
@@ -222,6 +231,7 @@ impl AudioEngine {
                                     *guard = None;
                                     play_cb.store(false, Ordering::Relaxed);
                                 }
+                                }
                             } else {
                                 for s in data.iter_mut() {
                                     *s = ($conv)(0.0);
@@ -251,6 +261,7 @@ impl AudioEngine {
             stream: Some(stream),
             slot,
             playing,
+            paused,
             device_name: dev_name,
             samplerate: actual_sr,
             pre_roll_ms,
@@ -278,14 +289,37 @@ impl AudioEngine {
             trigger,
             first_frame: None,
             pre_roll_ms: self.pre_roll_ms,
+            paused_at: None,
         });
+        self.paused.store(false, Ordering::Relaxed);
         self.playing.store(true, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn stop(&self) {
         *self.slot.lock() = None;
+        self.paused.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
+    }
+
+    /// 暂停/恢复：暂停时输出静音且不推进播放位置；恢复时把暂停时长从计时里抹掉。
+    pub fn set_paused(&self, paused: bool) {
+        let was = self.paused.swap(paused, Ordering::Relaxed);
+        if was == paused {
+            return;
+        }
+        let mut guard = self.slot.lock();
+        if let Some(active) = guard.as_mut() {
+            if paused {
+                active.paused_at = Some(Instant::now());
+            } else if let Some(t) = active.paused_at.take() {
+                let d = t.elapsed();
+                active.trigger += d;
+                if let Some(ff) = active.first_frame {
+                    active.first_frame = Some(ff + d);
+                }
+            }
+        }
     }
 
     /// 实时跳转到播放缓冲的指定比例位置（0.0..=1.0），零杂音无缝续播。

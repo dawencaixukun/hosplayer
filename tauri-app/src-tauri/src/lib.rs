@@ -418,6 +418,19 @@ impl SharedApp {
         }
     }
 
+    /// 拖动进度条时先暂停声音：主播放与扬声器试听一起静音并停住位置。
+    pub fn set_playback_paused(&self, paused: bool) {
+        let g = self.inner.lock();
+        if let Some(e) = g.engine.as_ref() {
+            e.set_paused(paused);
+        }
+        if matches!(g.preview_kind.as_deref(), Some("monitor") | Some("full") | Some("slice")) {
+            if let Some(pv) = g.preview.as_ref() {
+                pv.set_paused(paused);
+            }
+        }
+    }
+
     pub fn play_from_ratio(self: &Arc<Self>, ratio: f64) {
         let is_playing = self
             .inner
@@ -1296,6 +1309,11 @@ fn seek_playback(state: tauri::State<'_, Arc<SharedApp>>, ratio: f64) {
 }
 
 #[tauri::command]
+fn set_playback_paused(state: tauri::State<'_, Arc<SharedApp>>, paused: bool) {
+    state.inner().set_playback_paused(paused);
+}
+
+#[tauri::command]
 fn play_from_ratio(state: tauri::State<'_, Arc<SharedApp>>, ratio: f64) {
     state.inner().play_from_ratio(ratio);
 }
@@ -2033,6 +2051,7 @@ pub fn run() {
             play_current,
             stop_playback,
             seek_playback,
+            set_playback_paused,
             play_from_ratio,
             toggle_preview,
             stop_preview,

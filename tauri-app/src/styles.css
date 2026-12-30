@@ -693,6 +693,23 @@ input {
   cursor: ew-resize;
 }
 
+.progress-strip:focus {
+  outline: none;
+}
+.progress-strip:focus-visible {
+  outline: 2px solid var(--ring, var(--green));
+  outline-offset: 1px;
+}
+.progress-strip.scrubbing {
+  cursor: grabbing;
+}
+.progress-strip.scrubbing .progress-fill {
+  transition: none;
+}
+.progress-strip.settling .progress-fill {
+  transition: width 140ms ease;
+}
+
 .progress-strip.recording {
   cursor: default;
 }
