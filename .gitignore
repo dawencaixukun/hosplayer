@@ -6,10 +6,6 @@ outputs/
 *.mp3
 *.m4a
 
-# --- 模型权重：约 277MB，不随仓库发布，应用内按需下载 ---
-models/
-*.onnx
-
 # --- 本地运行态（各自机器不一样）---
 logs/
 state.json

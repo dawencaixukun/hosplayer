@@ -48,20 +48,21 @@ ACCEPTANCE.md         验收记录
 ## 仓库内容
 
 - 源码：`tauri-app/`（Tauri 2 + Rust，前端 + 后端）
+- `models/`：模型权重（Git LFS 存放，克隆前需 `git lfs install`），见下表
 - 根目录 `onnxruntime.dll` / `DirectML.dll` / `onnxruntime_providers_shared.dll`：推理运行库
 - 根目录 `hosplayer.exe`：打包好的桌面端（Release 里也有同一份）
 - `douyin-audio-test-*.apk`：安卓录音采集测试包（arm64 / x86_64）
 - `e2e_report.json` / `loopback_report.json`：实测数据
 - `tools/vad_eval/`、`hossplayer-design/`、`ACCEPTANCE.md`
 
-**模型不在仓库里**，体积太大，第一次用会按需下载到 `models/`：
+模型一览（`models/`）：
 
 | 文件 | 大小 | 用途 |
 |---|---|---|
 | `Kim_Vocal_2.onnx` | 约 64MB | 人声提取 |
 | `UVR-DeEcho-DeReverb.onnx` | 约 213MB | 去回响 |
 
-也不上传：`packs/`、`adapted/`（语音包与适配版）、`*.wav`、`logs/`、`state.json`、`config.json`、`node_modules/`、`target/`。
+语音包不上传：`packs/`、`adapted/`（语音包与适配版）、`*.wav`。另外 `logs/`、`state.json`、`config.json`、`node_modules/`、`target/` 是本机运行时产生的，也不入库。
 
 ## 注意
 
