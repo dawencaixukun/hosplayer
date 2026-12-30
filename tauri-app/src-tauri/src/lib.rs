@@ -16,7 +16,7 @@ use crate::packs::{Pack, PackDto};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +46,8 @@ pub struct SnapshotDto {
     pub target_rms_dbfs: f64,
     pub peak_ceiling_dbfs: f64,
     pub loudness_preset: Option<String>,
+    /// 后台正在按新响度档位重适配语音包（前端显示「正在应用档位…」）。
+    pub applying_packs: bool,
     /// 配置来源是否可信：config.json 带 hosplayer 版本标记才为 true；
     /// 被外部/旧版工具改写（标记缺失）为 false → 前端 0ms 标红。
     pub config_source_ok: bool,
@@ -86,6 +88,7 @@ pub struct RuntimeState {
     pub packs: Vec<Pack>,
     pub load_errors: Vec<String>,
     pub pack_idx: usize,
+    pub applying_packs: bool,
     pub mode_on: bool,
     pub error: Option<String>,
     pub recover_until: Option<Instant>,
@@ -120,6 +123,10 @@ pub struct SharedApp {
     pub device_lock: Mutex<()>,
     pub stop_flag: AtomicBool,
     pub app_handle: Mutex<Option<AppHandle>>,
+    /// 重载串行化：同一时刻只有一次 load_library 在跑，避免并发写适配缓存。
+    pub reload_lock: Mutex<()>,
+    /// 重载代次：切档位很快时旧的算完直接作废，只应用最新一次。
+    pub reload_gen: AtomicU64,
 }
 
 impl SharedApp {
@@ -189,6 +196,7 @@ impl SharedApp {
             target_rms_dbfs: g.cfg.target_rms_dbfs,
             peak_ceiling_dbfs: g.cfg.peak_ceiling_dbfs,
             loudness_preset: g.cfg.loudness_preset.clone(),
+            applying_packs: g.applying_packs,
             config_source_ok: config::config_source_ok(&g.config_path),
             models: modeldl::build_models_snapshot(&g.data_root, &g.model_downloading, &g.model_current_source, &g.model_errors),
             model_sources: modeldl::list_sources(&g.data_root),
@@ -216,7 +224,32 @@ impl SharedApp {
         }
     }
 
+    /// 同步重载（其余调用方保持原语义）：并发时串行化，只应用最新一次的结果。
     pub fn reload_packs(&self, preserve_name: Option<String>) {
+        let gen = self.reload_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.apply_reload(preserve_name, gen);
+    }
+
+    /// 后台重载：立即返回，UI 先拿到新档位配置；适配在后台线程做完再推一次状态。
+    pub fn reload_packs_async(self: &Arc<Self>, preserve_name: Option<String>) {
+        let gen = self.reload_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut g = self.inner.lock();
+            g.applying_packs = true;
+        }
+        self.emit_state();
+        let me = self.clone();
+        thread::spawn(move || {
+            me.apply_reload(preserve_name, gen);
+        });
+    }
+
+    fn apply_reload(&self, preserve_name: Option<String>, gen: u64) {
+        let _guard = self.reload_lock.lock();
+        // 排队期间又有更新的重载请求：交给它做，这次直接作废
+        if gen != self.reload_gen.load(Ordering::SeqCst) {
+            return;
+        }
         let (pdir, adir, cfg, old_name) = {
             let g = self.inner.lock();
             let old = preserve_name.or_else(|| g.packs.get(g.pack_idx).map(|p| p.name.clone()));
@@ -240,6 +273,10 @@ impl SharedApp {
             cfg.adapt_highpass_hz,
             cfg.adapt_transition_hz,
         );
+        // 算完发现已被更新的请求取代：丢弃这次结果（新请求会把 applying_packs 收尾）
+        if gen != self.reload_gen.load(Ordering::SeqCst) {
+            return;
+        }
         let mut idx = 0;
         if let Some(target) = old_name {
             if let Some(pos) = lib.iter().position(|p| p.name == target) {
@@ -251,6 +288,7 @@ impl SharedApp {
             g.packs = lib;
             g.load_errors = errs;
             g.pack_idx = idx;
+            g.applying_packs = false;
         }
         self.emit_state();
     }
@@ -1519,7 +1557,8 @@ fn update_audio_settings(
     }
     config::save_config(&cfg_path, &new_cfg).map_err(|e| e.to_string())?;
     if need_reload {
-        state.reload_packs(None);
+        // 重活（按新响度档位重适配语音包）丢后台，命令立刻返回让 UI 先响应
+        state.inner().reload_packs_async(None);
     } else {
         state.emit_state();
     }
@@ -1720,14 +1759,14 @@ fn rename_pack(
     if clean.is_empty() {
         return Err("名称不能为空".into());
     }
-    let (old_src, old_adapted, old_name, pdir) = {
+    let (old_src, old_name, pdir, adir) = {
         let g = state.inner.lock();
         let p = g.packs.get(index).ok_or_else(|| "语音包不存在".to_string())?;
         (
             p.source_path.clone(),
-            if p.adapted { Some(p.path.clone()) } else { None },
             p.name.clone(),
             state.packs_dir(&g.cfg, &g.data_root),
+            state.adapt_dir(&g.cfg, &g.data_root),
         )
     };
     if clean == old_name {
@@ -1738,11 +1777,8 @@ fn rename_pack(
         return Err(format!("已存在同名语音包「{clean}」"));
     }
     std::fs::rename(&old_src, &new_src).map_err(|e| format!("重命名失败：{e}"))?;
-    if let Some(old_ad) = old_adapted {
-        if old_ad != old_src && old_ad.exists() {
-            let _ = std::fs::remove_file(&old_ad);
-        }
-    }
+    // 旧名字在所有档位缓存目录里的适配文件一并清掉
+    packs::purge_adapted(&adir, &old_name);
     state.reload_packs(Some(clean.clone()));
     Ok(clean)
 }
@@ -1776,22 +1812,9 @@ fn delete_pack(state: tauri::State<'_, Arc<SharedApp>>, index: usize) -> Result<
         if ad != src && ad.exists() {
             let _ = std::fs::remove_file(&ad);
         }
-        // 同步清理 manifest.json 中对应缓存记录
-        let man_path = adir.join("manifest.json");
-        if let Ok(txt) = std::fs::read_to_string(&man_path) {
-            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                if let Some(map) = val.as_object_mut() {
-                    if let Some(fname) = ad.file_name().map(|s| s.to_string_lossy().to_string()) {
-                        map.remove(&fname);
-                        if let Ok(out) = serde_json::to_string_pretty(&val) {
-                            let _ = std::fs::write(&man_path, out);
-                        }
-                    }
-                }
-            }
-        }
     }
-    let _ = name;
+    // 这个包在所有档位缓存目录里的适配文件 + manifest 记录一并清掉
+    packs::purge_adapted(&adir, &name);
     state.reload_packs(None);
     Ok(())
 }
@@ -1989,6 +2012,7 @@ pub fn run() {
             packs: Vec::new(),
             load_errors: Vec::new(),
             pack_idx: 0,
+            applying_packs: false,
             mode_on: false,
             error: None,
             recover_until: None,
@@ -2020,6 +2044,8 @@ pub fn run() {
         device_lock: Mutex::new(()),
         stop_flag: AtomicBool::new(false),
         app_handle: Mutex::new(None),
+        reload_lock: Mutex::new(()),
+        reload_gen: AtomicU64::new(0),
     });
 
     let shared_setup = shared.clone();

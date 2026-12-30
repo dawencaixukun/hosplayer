@@ -43,6 +43,8 @@ const state = {
   scrubOriginRatio: null,
   scrubSettling: false,
   scrubKeyTimer: null,
+  presetPending: null,
+  loudnessDebounce: null,
   pendingSeekRatio: null,
 };
 
@@ -574,20 +576,31 @@ function renderSettings(snap, pack) {
     $('input-preroll').value = String(Math.round(snap.pre_roll_ms));
   }
 
+  // 档位乐观显示：点下去立刻换高亮/数值，不等后台重适配
+  if (state.presetPending) {
+    const p = state.presetPending;
+    const samePreset = (snap.loudness_preset || 'custom') === (p.preset || 'custom');
+    const sameRms = p.rms == null || Math.abs(snap.target_rms_dbfs - p.rms) < 0.05;
+    const samePeak = p.peak == null || Math.abs((snap.peak_ceiling_dbfs ?? -3) - p.peak) < 0.05;
+    if (samePreset && sameRms && samePeak && !snap.applying_packs) state.presetPending = null;
+  }
+  const viewPreset = state.presetPending ? state.presetPending.preset : snap.loudness_preset;
+  const viewRms = state.presetPending && state.presetPending.rms != null ? state.presetPending.rms : snap.target_rms_dbfs;
+  const viewPeak = state.presetPending && state.presetPending.peak != null ? state.presetPending.peak : snap.peak_ceiling_dbfs;
   document.querySelectorAll('#rms-presets .seg-btn').forEach((btn) => {
-    const active = snap.loudness_preset
-      ? btn.dataset.preset === snap.loudness_preset
-      : Math.abs(Number(btn.dataset.rms) - snap.target_rms_dbfs) < 0.6 && Math.abs(Number(btn.dataset.peak || -3) - (snap.peak_ceiling_dbfs ?? -3)) < 0.3;
+    const active = viewPreset
+      ? btn.dataset.preset === viewPreset
+      : Math.abs(Number(btn.dataset.rms) - viewRms) < 0.6 && Math.abs(Number(btn.dataset.peak || -3) - (viewPeak ?? -3)) < 0.3;
     btn.classList.toggle('active', active);
   });
   const rmsSlider = $('rms-custom');
-  const isNative = snap.loudness_preset === 'native';
+  const isNative = viewPreset === 'native';
   if (rmsSlider && document.activeElement !== rmsSlider) {
-    rmsSlider.value = String(Math.round(snap.target_rms_dbfs));
+    rmsSlider.value = String(Math.round(viewRms));
   }
   const peakSlider = $('peak-custom');
   if (peakSlider && document.activeElement !== peakSlider) {
-    peakSlider.value = String(snap.peak_ceiling_dbfs ?? -3);
+    peakSlider.value = String(viewPeak ?? -3);
   }
   for (const sl of [rmsSlider, peakSlider]) {
     if (sl) { sl.disabled = isNative; sl.style.opacity = isNative ? '0.4' : '1'; }
@@ -604,11 +617,12 @@ function renderSettings(snap, pack) {
   }
   const rmsCur = $('rms-current');
   if (rmsCur) {
-    if (snap.loudness_preset === 'native') {
-      rmsCur.textContent = '当前：原生直推（未经适配，破音风险自担）';
+    const applying = snap.applying_packs ? ' · 正在应用档位…' : '';
+    if (isNative) {
+      rmsCur.textContent = `当前：原生直推（未经适配，破音风险自担）${applying}`;
     } else {
-      const presetLabel = { steady: '稳妥档', clear: '清晰档', lively: '带劲档', loud: '响亮档' }[snap.loudness_preset] || '自定义';
-      rmsCur.textContent = `当前：${snap.target_rms_dbfs} dBFS · 峰值封顶 ${snap.peak_ceiling_dbfs ?? -3} dBFS（${presetLabel}）`;
+      const presetLabel = { steady: '稳妥档', clear: '清晰档', lively: '带劲档', loud: '响亮档' }[viewPreset] || '自定义';
+      rmsCur.textContent = `当前：${viewRms} dBFS · 峰值封顶 ${viewPeak ?? -3} dBFS（${presetLabel}）${applying}`;
     }
   }
   const curAiDev = snap.ai_device || 'gpu';
@@ -1504,28 +1518,70 @@ $('input-preroll').addEventListener('change', async (e) => {
   await invoke('update_audio_settings', { preRollMs: v });
   showToast(`前置缓冲已设为 ${Math.round(v)} ms`);
 });
+function refreshSettingsFromSnap() {
+  if (state.snap) renderSettings(state.snap, state.snap.packs[state.snap.pack_idx] || null);
+}
+
+// 滑杆/档位的写配置调用：防抖，重活在后台做，这里只等命令立刻返回
+function queueLoudnessUpdate(payload, delay) {
+  clearTimeout(state.loudnessDebounce);
+  const fire = async () => {
+    try {
+      await invoke('update_audio_settings', payload);
+    } catch (err) {
+      state.presetPending = null;
+      showToast(String(err), true);
+      refreshSettingsFromSnap();
+    }
+  };
+  if (delay > 0) state.loudnessDebounce = setTimeout(fire, delay);
+  else fire();
+}
+
 document.querySelectorAll('#rms-presets .seg-btn').forEach((btn) => {
   btn.addEventListener('click', async () => {
-    if (btn.dataset.preset === 'native') {
-      await invoke('update_audio_settings', { loudnessPreset: 'native' });
+    const preset = btn.dataset.preset || 'custom';
+    if (preset === 'native') {
+      state.presetPending = { preset: 'native', rms: null, peak: null };
+      refreshSettingsFromSnap();
+      await queueLoudnessUpdate({ loudnessPreset: 'native' }, 0);
       showToast('已切原生直推：未经适配，破音风险自担');
       return;
     }
     const v = Number(btn.dataset.rms);
     const peak = Number(btn.dataset.peak || -3);
-    await invoke('update_audio_settings', { targetRmsDbfs: v, peakCeilingDbfs: peak, loudnessPreset: btn.dataset.preset || 'custom' });
+    state.presetPending = { preset, rms: v, peak };
+    refreshSettingsFromSnap();
+    await queueLoudnessUpdate({ targetRmsDbfs: v, peakCeilingDbfs: peak, loudnessPreset: preset }, 0);
     showToast(`目标响度已切至 ${v} dBFS · 峰值封顶 ${peak} dBFS`);
   });
 });
+$('rms-custom')?.addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  state.presetPending = { preset: 'custom', rms: v, peak: null };
+  refreshSettingsFromSnap();
+  queueLoudnessUpdate({ targetRmsDbfs: v, loudnessPreset: 'custom' }, 320);
+});
 $('rms-custom')?.addEventListener('change', async (e) => {
   const v = Number(e.target.value);
-  await invoke('update_audio_settings', { targetRmsDbfs: v, loudnessPreset: 'custom' });
+  state.presetPending = { preset: 'custom', rms: v, peak: null };
+  refreshSettingsFromSnap();
+  await queueLoudnessUpdate({ targetRmsDbfs: v, loudnessPreset: 'custom' }, 0);
   showToast(`自定义响度已设为 ${v} dBFS`);
+});
+$('peak-custom')?.addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  const cur = state.snap ? state.snap.target_rms_dbfs : -24;
+  state.presetPending = { preset: 'custom', rms: cur, peak: v };
+  refreshSettingsFromSnap();
+  queueLoudnessUpdate({ targetRmsDbfs: cur, peakCeilingDbfs: v, loudnessPreset: 'custom' }, 320);
 });
 $('peak-custom')?.addEventListener('change', async (e) => {
   const v = Number(e.target.value);
   const cur = state.snap ? state.snap.target_rms_dbfs : -24;
-  await invoke('update_audio_settings', { targetRmsDbfs: cur, peakCeilingDbfs: v, loudnessPreset: 'custom' });
+  state.presetPending = { preset: 'custom', rms: cur, peak: v };
+  refreshSettingsFromSnap();
+  await queueLoudnessUpdate({ targetRmsDbfs: cur, peakCeilingDbfs: v, loudnessPreset: 'custom' }, 0);
   showToast(`自定义峰值封顶已设为 ${v} dBFS`);
 });
 const AI_DEV_LABELS = { gpu: '独显', igpu: '核显', cpu: 'CPU' };

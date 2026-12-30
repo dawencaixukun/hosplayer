@@ -564,6 +564,82 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+/// 适配参数指纹：每个档位一份独立缓存目录，切回算过的档位直接命中。
+fn params_key(p: &AdaptParams) -> String {
+    format!(
+        "v{}_sr{}_rms{:.2}_peak{:.2}_lp{:.1}_hp{:.1}_tr{:.1}",
+        p.dsp_version,
+        p.target_sr,
+        p.target_rms_dbfs,
+        p.peak_ceiling_dbfs,
+        p.lowpass_hz,
+        p.highpass_hz,
+        p.transition_hz
+    )
+}
+
+const ADAPT_CACHE_DIRS: usize = 4;
+
+/// 只保留最近用过的几个档位缓存目录（当前档位必留），其余淘汰，避免目录无限膨胀。
+fn prune_adapt_caches(root: &Path, keep_key: &str) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    let mut dirs: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() && name.starts_with("v") && name.contains("_rms") {
+            let t = fs::metadata(p.join(MANIFEST_NAME))
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            dirs.push((t, name));
+        }
+    }
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut kept = 0usize;
+    for (_, name) in dirs {
+        if name == keep_key {
+            kept += 1;
+            continue;
+        }
+        if kept < ADAPT_CACHE_DIRS {
+            kept += 1;
+        } else {
+            let _ = fs::remove_dir_all(root.join(&name));
+        }
+    }
+}
+
+/// 删除某个语音包在所有档位缓存目录里的适配文件 + manifest 记录（重命名/删除时用）。
+pub fn purge_adapted(adapt_root: &Path, stem: &str) {
+    let file_name = format!("{stem}{ADAPT_TAG}.wav");
+    let mut targets: Vec<PathBuf> = vec![adapt_root.to_path_buf()];
+    if let Ok(rd) = fs::read_dir(adapt_root) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                targets.push(e.path());
+            }
+        }
+    }
+    for dir in targets {
+        let f = dir.join(&file_name);
+        if f.is_file() {
+            let _ = fs::remove_file(&f);
+        }
+        let man_path = dir.join(MANIFEST_NAME);
+        if let Ok(txt) = fs::read_to_string(&man_path) {
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if let Some(map) = val.as_object_mut() {
+                    if map.remove(&file_name).is_some() {
+                        if let Ok(out) = serde_json::to_string_pretty(&val) {
+                            let _ = fs::write(&man_path, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn load_manifest(adapt_dir: &Path) -> BTreeMap<String, ManifestEntry> {
     fs::read_to_string(adapt_dir.join(MANIFEST_NAME))
         .ok()
@@ -735,16 +811,6 @@ pub fn load_library(
         natural_cmp(&sa, &sb)
     });
 
-    if adapt {
-        let _ = fs::create_dir_all(adapt_dir);
-    }
-    let mut man = if adapt {
-        load_manifest(adapt_dir)
-    } else {
-        BTreeMap::new()
-    };
-    let mut man_dirty = false;
-
     let params = AdaptParams {
         target_sr,
         target_rms_dbfs: (target_rms_dbfs * 100.0).round() / 100.0,
@@ -754,6 +820,21 @@ pub fn load_library(
         transition_hz: (transition_hz * 10.0).round() / 10.0,
         dsp_version: 3,
     };
+    let key = params_key(&params);
+    let adapt_root = adapt_dir.to_path_buf();
+    let adapt_dir: PathBuf = if adapt {
+        let d = adapt_root.join(&key);
+        let _ = fs::create_dir_all(&d);
+        d
+    } else {
+        adapt_root.clone()
+    };
+    let mut man = if adapt {
+        load_manifest(&adapt_dir)
+    } else {
+        BTreeMap::new()
+    };
+    let mut man_dirty = false;
 
     for src in files {
         let fname = src
@@ -900,7 +981,13 @@ pub fn load_library(
     }
 
     if man_dirty {
-        save_manifest(adapt_dir, &man);
+        save_manifest(&adapt_dir, &man);
+    } else if adapt {
+        // 未改动也刷一次 manifest mtime，让 LRU 淘汰按最近使用排序
+        let _ = fs::write(adapt_dir.join(MANIFEST_NAME), fs::read_to_string(adapt_dir.join(MANIFEST_NAME)).unwrap_or_default());
+    }
+    if adapt {
+        prune_adapt_caches(&adapt_root, &key);
     }
     (packs, errs)
 }
