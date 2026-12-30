@@ -230,6 +230,31 @@ impl SharedApp {
         self.apply_reload(preserve_name, gen);
     }
 
+    /// 当前配置对应的适配档位是否整库命中缓存（仅 stat，秒判）。
+    fn adapt_cache_ready_for_cfg(&self) -> bool {
+        let (pdir, adir, cfg) = {
+            let g = self.inner.lock();
+            if !g.cfg.wechat_adapt || g.cfg.loudness_preset.as_deref() == Some("native") {
+                return false;
+            }
+            (
+                self.packs_dir(&g.cfg, &g.data_root),
+                self.adapt_dir(&g.cfg, &g.data_root),
+                g.cfg.clone(),
+            )
+        };
+        packs::adapt_cache_ready(
+            &pdir,
+            &adir,
+            cfg.cable_rate,
+            cfg.target_rms_dbfs,
+            cfg.peak_ceiling_dbfs,
+            cfg.adapt_lowpass_hz,
+            cfg.adapt_highpass_hz,
+            cfg.adapt_transition_hz,
+        )
+    }
+
     /// 后台重载：立即返回，UI 先拿到新档位配置；适配在后台线程做完再推一次状态。
     pub fn reload_packs_async(self: &Arc<Self>, preserve_name: Option<String>) {
         let gen = self.reload_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1557,8 +1582,15 @@ fn update_audio_settings(
     }
     config::save_config(&cfg_path, &new_cfg).map_err(|e| e.to_string())?;
     if need_reload {
-        // 重活（按新响度档位重适配语音包）丢后台，命令立刻返回让 UI 先响应
-        state.inner().reload_packs_async(None);
+        // 先把新档位配置推给 UI（高亮/读数立刻变）
+        state.emit_state();
+        if state.inner().adapt_cache_ready_for_cfg() {
+            // 切回算过的档位：整库命中缓存，同步秒切，不闪「正在应用」
+            state.reload_packs(None);
+        } else {
+            // 没算过：重活丢后台，命令立刻返回让 UI 先响应
+            state.inner().reload_packs_async(None);
+        }
     } else {
         state.emit_state();
     }

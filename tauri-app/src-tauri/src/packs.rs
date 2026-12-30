@@ -564,6 +564,25 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+fn adapt_params(
+    target_sr: u32,
+    target_rms_dbfs: f64,
+    peak_ceiling_dbfs: f64,
+    lowpass_hz: f64,
+    highpass_hz: f64,
+    transition_hz: f64,
+) -> AdaptParams {
+    AdaptParams {
+        target_sr,
+        target_rms_dbfs: (target_rms_dbfs * 100.0).round() / 100.0,
+        peak_ceiling_dbfs: (peak_ceiling_dbfs * 100.0).round() / 100.0,
+        lowpass_hz: (lowpass_hz * 10.0).round() / 10.0,
+        highpass_hz: (highpass_hz * 10.0).round() / 10.0,
+        transition_hz: (transition_hz * 10.0).round() / 10.0,
+        dsp_version: 3,
+    }
+}
+
 /// 适配参数指纹：每个档位一份独立缓存目录，切回算过的档位直接命中。
 fn params_key(p: &AdaptParams) -> String {
     format!(
@@ -773,6 +792,59 @@ fn normalize_with_soft_limit(
     gain_db
 }
 
+/// 目标档位是否整库命中缓存：只查 manifest + 文件时间（stat），不读音频，秒判。
+/// 用于决定走「同步秒切、不闪正在应用」还是「后台重适配」。
+pub fn adapt_cache_ready(
+    packs_dir: &Path,
+    adapt_root: &Path,
+    target_sr: u32,
+    target_rms_dbfs: f64,
+    peak_ceiling_dbfs: f64,
+    lowpass_hz: f64,
+    highpass_hz: f64,
+    transition_hz: f64,
+) -> bool {
+    let params = adapt_params(
+        target_sr,
+        target_rms_dbfs,
+        peak_ceiling_dbfs,
+        lowpass_hz,
+        highpass_hz,
+        transition_hz,
+    );
+    let dir = adapt_root.join(params_key(&params));
+    let man = load_manifest(&dir);
+    let Ok(rd) = fs::read_dir(packs_dir) else { return false };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_wav = p
+            .extension()
+            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("wav"))
+            .unwrap_or(false);
+        if !is_wav {
+            continue;
+        }
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let out_name = format!("{stem}{ADAPT_TAG}.wav");
+        let out_path = dir.join(&out_name);
+        let Ok(out_meta) = fs::metadata(&out_path) else { return false };
+        let Some(entry) = man.get(&out_name) else { return false };
+        if entry.params != params {
+            return false;
+        }
+        // 源文件比适配文件新，说明源被改过 → 缓存不算命中
+        if let (Ok(a), Ok(b)) = (out_meta.modified(), fs::metadata(&p).and_then(|m| m.modified())) {
+            if a < b {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn load_library(
     packs_dir: &Path,
     adapt_dir: &Path,
@@ -811,15 +883,14 @@ pub fn load_library(
         natural_cmp(&sa, &sb)
     });
 
-    let params = AdaptParams {
+    let params = adapt_params(
         target_sr,
-        target_rms_dbfs: (target_rms_dbfs * 100.0).round() / 100.0,
-        peak_ceiling_dbfs: (peak_ceiling_dbfs * 100.0).round() / 100.0,
-        lowpass_hz: (lowpass_hz * 10.0).round() / 10.0,
-        highpass_hz: (highpass_hz * 10.0).round() / 10.0,
-        transition_hz: (transition_hz * 10.0).round() / 10.0,
-        dsp_version: 3,
-    };
+        target_rms_dbfs,
+        peak_ceiling_dbfs,
+        lowpass_hz,
+        highpass_hz,
+        transition_hz,
+    );
     let key = params_key(&params);
     let adapt_root = adapt_dir.to_path_buf();
     let adapt_dir: PathBuf = if adapt {
