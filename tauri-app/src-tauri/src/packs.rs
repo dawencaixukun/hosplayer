@@ -1407,3 +1407,116 @@ pub fn zip_import_entry(zip_path: &Path, entry_name: &str, import_name: &str, pa
     let _ = fs::remove_file(&tmp);
     Ok(dst)
 }
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hosplayer_test_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_wav(path: &Path, frames: usize) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..frames {
+            w.write_sample(0i16).unwrap();
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn zip_rel_dir_rules() {
+        assert_eq!(zip_rel_dir("a.mp3").unwrap(), "");
+        assert_eq!(zip_rel_dir("抖音/搞笑/x.mp3").unwrap(), "抖音/搞笑");
+        // 超过 3 层摊到第 3 层
+        assert_eq!(zip_rel_dir("a/b/c/d/e/x.mp3").unwrap(), "a/b/c");
+        // 反斜杠也当分隔符
+        assert_eq!(zip_rel_dir("抖音\\搞笑\\x.mp3").unwrap(), "抖音/搞笑");
+        // 路径非法：.. / 绝对路径 / 盘符
+        assert_eq!(zip_rel_dir("../evil.mp3"), Err("路径非法".to_string()));
+        assert_eq!(zip_rel_dir("ok/../evil.mp3"), Err("路径非法".to_string()));
+        assert_eq!(zip_rel_dir("/abs/x.mp3"), Err("路径非法".to_string()));
+        assert_eq!(zip_rel_dir("C:/win/x.mp3"), Err("路径非法".to_string()));
+    }
+
+    #[test]
+    fn list_dirs_counts_and_empty() {
+        let root = tmp_dir("dirs");
+        fs::create_dir_all(root.join("抖音/搞笑")).unwrap();
+        fs::create_dir_all(root.join("空目录")).unwrap();
+        write_wav(&root.join("抖音/a.wav"), 400);
+        write_wav(&root.join("抖音/搞笑/b.wav"), 400);
+
+        let dirs = list_dirs(&root, "");
+        assert_eq!(dirs.len(), 2);
+        let dou = dirs.iter().find(|d| d.name == "抖音").unwrap();
+        assert_eq!(dou.path, "抖音");
+        assert_eq!(dou.count, 2); // 递归计数（含子目录）
+        let empty = dirs.iter().find(|d| d.name == "空目录").unwrap();
+        assert_eq!(empty.count, 0);
+
+        let sub = list_dirs(&root, "抖音");
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].path, "抖音/搞笑");
+        assert_eq!(sub[0].count, 1);
+
+        // 不存在的目录（外部删除后的场景）：返回空，不 panic
+        assert!(list_dirs(&root, "不存在").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_preview_and_import_with_subdir() {
+        let root = tmp_dir("zip");
+        let wav = root.join("src.wav");
+        write_wav(&wav, 800);
+        let zpath = root.join("t.zip");
+        {
+            let f = fs::File::create(&zpath).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opt = zip::write::SimpleFileOptions::default();
+            let bytes = fs::read(&wav).unwrap();
+            for name in ["抖音/搞笑/歌.m4a", "../evil.wav", "a/b/c/d/e/deep.wav"] {
+                zw.start_file(name, opt).unwrap();
+                std::io::Write::write_all(&mut zw, &bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let items = zip_preview(&zpath).unwrap();
+        let sub = items.iter().find(|i| i.entry == "抖音/搞笑/歌.m4a").unwrap();
+        assert!(sub.supported, "子目录条目应可导入: {}", sub.reason);
+        assert_eq!(sub.rel_dir, "抖音/搞笑");
+        let evil = items.iter().find(|i| i.entry == "../evil.wav").unwrap();
+        assert!(!evil.supported);
+        assert_eq!(evil.reason, "路径非法");
+        let deep = items.iter().find(|i| i.entry == "a/b/c/d/e/deep.wav").unwrap();
+        assert_eq!(deep.rel_dir, "a/b/c");
+
+        // 导入到「当前目录/抖音/搞笑」：目录自动建出来
+        let cur = root.join("packs");
+        let target = cur.join(&sub.rel_dir);
+        let dst = zip_import_entry(&zpath, "抖音/搞笑/歌.m4a", &sub.suggested_name, &target).unwrap();
+        assert!(dst.is_file());
+        assert_eq!(dst.file_name().unwrap().to_string_lossy(), "歌.wav");
+        // 同名再导一次：加数字后缀，不覆盖
+        let dst2 = zip_import_entry(&zpath, "抖音/搞笑/歌.m4a", &sub.suggested_name, &target).unwrap();
+        assert_ne!(dst, dst2);
+        assert_eq!(dst2.file_name().unwrap().to_string_lossy(), "歌_2.wav");
+
+        let dirs = list_dirs(&cur, "");
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, "抖音");
+        assert_eq!(dirs[0].count, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
