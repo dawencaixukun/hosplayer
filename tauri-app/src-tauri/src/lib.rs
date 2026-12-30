@@ -325,11 +325,8 @@ impl SharedApp {
             // 当前目录被外部删除/改名：回退到最近一个仍存在的上级（最差回根）
             if !g.cur_dir.is_empty() {
                 let pdir = self.packs_dir(&g.cfg, &g.data_root);
-                let mut cur = g.cur_dir.clone();
-                while !cur.is_empty() && !pdir.join(&cur).is_dir() {
-                    cur = cur.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
-                    fell_back = true;
-                }
+                let (cur, fell) = packs::fallback_existing_dir(&pdir, &g.cur_dir);
+                fell_back = fell;
                 g.cur_dir = cur;
             }
         }

@@ -313,11 +313,28 @@ function renderStatusPill(snap) {
   $('status-text').textContent = pillText;
 }
 
-// 目录面包屑：语音包 › 抖音 › 搞笑（当前段加粗不可点；超过 4 段中间折叠成 …）
+// 目录面包屑：语音包 › 抖音 › 搞笑（当前段加粗不可点；超过 4 段中间折叠成 …，… 可点开被折叠的段）
+let crumbMenuEl = null;
+function closeCrumbMenu() {
+  if (crumbMenuEl) {
+    crumbMenuEl.remove();
+    crumbMenuEl = null;
+  }
+}
+document.addEventListener('click', (e) => {
+  if (crumbMenuEl && !e.target.closest('.crumb-menu') && !e.target.closest('.crumb-ellipsis-btn')) closeCrumbMenu();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && crumbMenuEl) {
+    e.preventDefault();
+    closeCrumbMenu();
+  }
+});
 function renderDirCrumbs(curDir) {
   const el = $('dir-crumbs');
   const up = $('btn-dir-up');
   if (!el) return;
+  crumbMenuEl = null;
   const segs = curDir ? curDir.split('/').filter(Boolean) : [];
   if (up) up.classList.toggle('hidden', segs.length === 0);
   el.innerHTML = '';
@@ -327,6 +344,11 @@ function renderDirCrumbs(curDir) {
   root.textContent = '语音包';
   if (segs.length) root.addEventListener('click', () => invoke('set_dir', { dir: '' }).catch((e) => showToast(String(e), true)));
   el.appendChild(root);
+  // 被折叠的段：除「语音包」和最后两段之外的全部段
+  const foldedSegs = segs.slice(0, Math.max(segs.length - 2, 0)).map((name, i) => ({
+    name,
+    path: segs.slice(0, i + 1).join('/'),
+  }));
   let items;
   if (segs.length >= 4) {
     const tail = segs.slice(-2).map((name, k) => ({
@@ -343,9 +365,33 @@ function renderDirCrumbs(curDir) {
     sep.textContent = '›';
     el.appendChild(sep);
     if (it.ellipsis) {
-      const dots = document.createElement('span');
-      dots.className = 'crumb-ellipsis';
+      const dots = document.createElement('button');
+      dots.type = 'button';
+      dots.className = 'crumb-ellipsis-btn';
       dots.textContent = '…';
+      dots.title = '展开被折叠的目录';
+      dots.setAttribute('aria-haspopup', 'menu');
+      dots.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (crumbMenuEl) { closeCrumbMenu(); return; }
+        const menu = document.createElement('div');
+        menu.className = 'crumb-menu';
+        menu.setAttribute('role', 'menu');
+        foldedSegs.forEach((s) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'crumb-menu-item';
+          b.setAttribute('role', 'menuitem');
+          b.textContent = s.name;
+          b.addEventListener('click', () => {
+            closeCrumbMenu();
+            invoke('set_dir', { dir: s.path }).catch((err) => showToast(String(err), true));
+          });
+          menu.appendChild(b);
+        });
+        el.appendChild(menu);
+        crumbMenuEl = menu;
+      });
       el.appendChild(dots);
       return;
     }
@@ -457,7 +503,14 @@ function renderSnapshot(snap) {
     if (!dirs.length && !packsInDir.length && !listErrs.length) {
       const empty = document.createElement('div');
       empty.className = 'pack-empty';
-      empty.textContent = curDir ? '这个目录里还没有语音包，点 + 导入 添加' : '还没有语音包，点 + 导入 添加';
+      const msg = document.createElement('div');
+      msg.textContent = curDir ? '这个目录里还没有语音包' : '还没有语音包';
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'btn btn-ink btn-xs pack-empty-add';
+      addBtn.textContent = '+ 导入';
+      addBtn.addEventListener('click', () => { if (typeof setImportMenu === 'function') setImportMenu(true); });
+      empty.append(msg, addBtn);
       listEl.appendChild(empty);
     }
     // 进入/换目录：滚动回顶部（0ms，不做转场）

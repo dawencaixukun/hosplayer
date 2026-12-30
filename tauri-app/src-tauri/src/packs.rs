@@ -741,6 +741,20 @@ fn count_wavs(dir: &Path, depth: usize) -> usize {
     n
 }
 
+/// 当前目录不存在时回退到最近一个仍存在的上级（最差回根）。返回 (新目录, 是否发生了回退)。
+pub fn fallback_existing_dir(packs_root: &Path, cur: &str) -> (String, bool) {
+    if cur.is_empty() {
+        return (String::new(), false);
+    }
+    let mut c = cur.to_string();
+    let mut fell = false;
+    while !c.is_empty() && !packs_root.join(&c).is_dir() {
+        c = c.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
+        fell = true;
+    }
+    (c, fell)
+}
+
 /// 列出 rel 目录下的直接子文件夹（自然序）。
 pub fn list_dirs(packs_root: &Path, rel: &str) -> Vec<DirEntryDto> {
     let base = if rel.is_empty() { packs_root.to_path_buf() } else { packs_root.join(rel) };
@@ -1432,6 +1446,25 @@ mod dir_tests {
             w.write_sample(0i16).unwrap();
         }
         w.finalize().unwrap();
+    }
+
+    #[test]
+    fn fallback_existing_dir_walks_up() {
+        let root = tmp_dir("fallback");
+        fs::create_dir_all(root.join("A/B/C")).unwrap();
+        assert_eq!(fallback_existing_dir(&root, "A/B/C"), ("A/B/C".to_string(), false));
+        // C 被外部删掉 → 回到最近的 A/B，而不是一律甩回根
+        fs::remove_dir_all(root.join("A/B/C")).unwrap();
+        assert_eq!(fallback_existing_dir(&root, "A/B/C"), ("A/B".to_string(), true));
+        // A/B 也没了 → 回 A
+        fs::remove_dir_all(root.join("A/B")).unwrap();
+        assert_eq!(fallback_existing_dir(&root, "A/B/C"), ("A".to_string(), true));
+        // A 也没了 → 回根
+        fs::remove_dir_all(root.join("A")).unwrap();
+        assert_eq!(fallback_existing_dir(&root, "A/B/C"), (String::new(), true));
+        // 本来就在根：不触发回退（不弹 toast）
+        assert_eq!(fallback_existing_dir(&root, ""), (String::new(), false));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
