@@ -17,6 +17,7 @@ logs/
 state.json
 cable_format_backup.json
 config.json
+model_sources.json
 
 # --- Python 缓存 ---
 __pycache__/
