@@ -1,0 +1,116 @@
+/* hosplayer — motion tokens (drop-in). Only transform & opacity animate. */
+:root {
+  --dur-instant: 90ms;
+  --dur-fast: 140ms;
+  --dur-base: 200ms;
+  --dur-slow: 320ms;
+  --dur-sheet: 380ms;
+  --dur-settle: 180ms;
+
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-move: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring-soft: cubic-bezier(0.34, 1.3, 0.64, 1);
+
+  --enter-shift: 12px;
+  --cover-scale-from: 0.96;
+  --stagger-step: 24ms;
+  --stagger-max: 8;
+  --stagger-limit: 12;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-instant: 0ms;
+    --dur-fast: 0ms;
+    --dur-base: 0ms;
+    --dur-slow: 0ms;
+    --dur-sheet: 0ms;
+    --dur-settle: 0ms;
+    --enter-shift: 0px;
+    --cover-scale-from: 1;
+    --stagger-step: 0ms;
+    --stagger-max: 0;
+  }
+}
+
+/* 1. page enter / exit */
+.hp-page-enter {
+  animation: hp-page-in var(--dur-base) var(--ease-out) both;
+}
+.hp-page-exit {
+  animation: hp-page-out var(--dur-fast) var(--ease-in) both;
+  pointer-events: none;
+}
+@keyframes hp-page-in {
+  from { opacity: 0; transform: translateY(var(--enter-shift)); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes hp-page-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+
+/* 2. list FLIP: measure first, then set --flip-x/--flip-y on the node */
+.hp-flip {
+  transform: translate(var(--flip-x, 0), var(--flip-y, 0));
+}
+.hp-flip-run {
+  transition: transform var(--dur-base) var(--ease-move);
+  transform: translate(0, 0);
+}
+
+/* 3. mini bar / sheet expand-collapse: animate inner layer, never height */
+.hp-sheet-content {
+  transform-origin: bottom center;
+  transition: transform var(--dur-sheet) var(--ease-out), opacity var(--dur-base) var(--ease-out);
+}
+.hp-sheet-collapsed .hp-sheet-content {
+  transform: translateY(100%) scaleY(0.98);
+  opacity: 0;
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-in);
+  pointer-events: none;
+}
+
+/* 4. NowPlaying cover (shared element via view-transition-name when supported) */
+.hp-cover {
+  view-transition-name: cover;
+}
+.hp-cover-enter {
+  animation: hp-cover-in var(--dur-slow) var(--ease-out) both;
+}
+.hp-cover-exit {
+  animation: hp-page-out var(--dur-fast) var(--ease-in) both;
+}
+@keyframes hp-cover-in {
+  from { opacity: 0; transform: scale(var(--cover-scale-from)); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+/* 5. sliders: never transition while dragging */
+.hp-scrub {
+  transition: none;
+}
+.hp-scrub-settle {
+  transition: transform var(--dur-settle) var(--ease-out), opacity var(--dur-instant) linear;
+}
+
+/* 7. decoration only while playing */
+.hp-deco-spin {
+  animation: hp-spin 24s linear infinite;
+  will-change: transform;
+}
+.hp-paused .hp-deco-spin {
+  animation-play-state: paused;
+}
+@keyframes hp-spin { to { transform: rotate(360deg); } }
+
+/* cleanup helper: classes set will-change only during a transition */
+.hp-animating { will-change: transform, opacity; }
+
+@media (prefers-reduced-motion: reduce) {
+  .hp-page-enter, .hp-page-exit, .hp-cover-enter, .hp-cover-exit { animation: none; }
+  .hp-flip-run { transition: opacity var(--dur-fast) linear; }
+  .hp-deco-spin { animation: none; }
+}

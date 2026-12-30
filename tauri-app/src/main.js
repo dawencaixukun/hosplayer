@@ -1,0 +1,1570 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  snap: null,
+  waveform: null,
+  waveformReqSeq: 0,
+  trimStart: 0,
+  trimEnd: 0,
+  dragging: null,
+  capturingAction: null,
+  inSettings: false,
+  toastTimer: null,
+  packListSig: '',
+  hotkeySig: '',
+  // 实时播放进度追踪（同时支持发送播放、双击本地试听、试听选段）
+  playStartedAt: 0,
+  playTotalMs: 0,
+  playActiveKey: '',
+  playActiveLabel: '',
+  playActiveKind: '',
+  playRaf: null,
+  doneFlashUntil: 0,
+  doneTimer: null,
+  playheadRatio: null,
+  // 系统内录实时状态
+  recording: false,
+  recElapsedS: 0,
+  recLevel: 0,
+  recDevice: '',
+  dereverbing: false,
+  dereverbPct: 0,
+  dereverbLabel: '',
+  renameTargetIdx: null,
+  deleteTargetIdx: null,
+  ctxTargetIdx: null,
+  zipPreview: null,
+  zipImporting: false,
+  scrubbing: false,
+  pendingSeekRatio: null,
+};
+
+const HOTKEY_ROWS = [
+  { action: 'play', title: '播放 / 停止语音包', desc: '按一下推进 CABLE 播放，播放中再按一下立即停止（含耳返）' },
+  { action: 'preview', title: '本地试听', desc: '仅从扬声器/耳机试听，不进入微信' },
+  { action: 'record', title: '系统内录（开始/停止）', desc: '直接录制电脑内部声音，按一下开始、再按停止并弹重命名' },
+  { action: 'prev_pack', title: '上一个语音包', desc: '循环切换到上一条' },
+  { action: 'next_pack', title: '下一个语音包', desc: '循环切换到下一条' },
+  { action: 'toggle_mode', title: '切换虚拟麦 / 真麦', desc: '临时需要语音通话时切回真实麦克风' },
+  { action: 'quit', title: '退出程序', desc: '安全退出并自动切回真实麦克风' },
+];
+
+function showToast(msg, isError = false) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.toggle('error', isError);
+  el.classList.remove('hidden');
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+}
+
+function fmtCombo(c) {
+  if (!c) return '';
+  return c
+    .split('+')
+    .map((p) => (p.length <= 3 ? p.toUpperCase() : p[0].toUpperCase() + p.slice(1)))
+    .join('+');
+}
+
+function comboFromKeyEvent(e) {
+  const k = e.key.toLowerCase();
+  if (['control', 'alt', 'shift', 'meta'].includes(k)) return null;
+  if (k === 'escape' && !e.ctrlKey && !e.altKey && !e.shiftKey) return 'esc';
+
+  let key = k;
+  if (k === ' ') key = 'space';
+  else if (k === 'arrowleft') key = 'left';
+  else if (k === 'arrowright') key = 'right';
+  else if (k === 'arrowup') key = 'up';
+  else if (k === 'arrowdown') key = 'down';
+  else if (k === '-') key = 'minus';
+  else if (k.length === 1 && /^[a-z0-9\[\];',.\/=\\`]$/.test(k)) key = k;
+  else if (/^f([1-9]|1[0-2])$/.test(k)) key = k;
+  else if (['enter', 'tab', 'backspace', 'delete', 'home', 'end', 'pageup', 'pagedown', 'insert'].includes(k)) key = k;
+  else return null;
+
+  const mods = [];
+  if (e.ctrlKey) mods.push('ctrl');
+  if (e.altKey) mods.push('alt');
+  if (e.shiftKey) mods.push('shift');
+  return [...mods, key].join('+');
+}
+
+// ============================================================ 实时进度条 & 倒计时
+function getActiveTrack(snap) {
+  if (!snap) return null;
+  if (snap.playing && snap.playing_dur_s) {
+    const name = snap.playing_pack || '';
+    return {
+      key: `play:${name}`,
+      kind: 'play',
+      label: `正在播放 ${name}`,
+      durMs: Math.max(snap.playing_dur_s * 1000, 100),
+    };
+  }
+  if (snap.previewing && snap.preview_dur_s && snap.preview_kind !== 'monitor') {
+    const name = snap.preview_pack || '';
+    const isSlice = snap.preview_kind === 'slice';
+    return {
+      key: `prev:${snap.preview_kind || 'full'}:${name}`,
+      kind: snap.preview_kind || 'full',
+      label: `${isSlice ? '正在试听选段' : '正在试听'} ${name}`,
+      durMs: Math.max(snap.preview_dur_s * 1000, 100),
+    };
+  }
+  return null;
+}
+
+function syncPlaybackProgress(snap) {
+  const active = getActiveTrack(snap);
+  if (active) {
+    if (!state.playStartedAt || state.playActiveKey !== active.key) {
+      state.playActiveKey = active.key;
+      state.playActiveLabel = active.label;
+      state.playActiveKind = active.kind;
+      state.playTotalMs = active.durMs;
+      const r = state.pendingSeekRatio != null ? state.pendingSeekRatio : 0;
+      state.pendingSeekRatio = null;
+      state.playStartedAt = performance.now() - r * state.playTotalMs;
+      state.doneFlashUntil = 0;
+      clearTimeout(state.doneTimer);
+      startProgressLoop();
+    } else {
+      state.playActiveLabel = active.label;
+      state.playTotalMs = active.durMs;
+    }
+  } else if (state.playStartedAt) {
+    stopProgressLoop();
+  }
+  updateProgressUI();
+}
+
+function startProgressLoop() {
+  cancelAnimationFrame(state.playRaf);
+  const tick = () => {
+    if (!state.playStartedAt) return;
+    updateProgressUI();
+    state.playRaf = requestAnimationFrame(tick);
+  };
+  state.playRaf = requestAnimationFrame(tick);
+}
+
+function stopProgressLoop() {
+  cancelAnimationFrame(state.playRaf);
+  state.playStartedAt = 0;
+  state.playActiveKey = '';
+  state.playActiveLabel = '';
+  state.playActiveKind = '';
+  state.playheadRatio = null;
+  state.pendingSeekRatio = null;
+  const fill = $('progress-fill');
+  if (fill && !state.recording) fill.style.width = '0%';
+  drawWaveform();
+}
+
+function flashPlayDone() {
+  stopProgressLoop();
+  state.doneFlashUntil = performance.now() + 2600;
+  updateProgressUI();
+  if (state.snap) renderStatusPill(state.snap);
+  clearTimeout(state.doneTimer);
+  state.doneTimer = setTimeout(() => {
+    state.doneFlashUntil = 0;
+    updateProgressUI();
+    if (state.snap) renderStatusPill(state.snap);
+  }, 2650);
+}
+
+function updateProgressUI() {
+  const strip = $('progress-strip');
+  const fill = $('progress-fill');
+  const label = $('progress-label');
+  const timeEl = $('progress-time');
+  const recCancel = $('btn-rec-cancel');
+  const recStop = $('btn-rec-stop');
+  const playStop = $('btn-play-stop');
+  const snap = state.snap;
+
+  if (state.recording) {
+    strip.className = 'progress-strip recording';
+    const pct = Math.min(Math.max(state.recLevel * 140, 2), 100);
+    fill.style.width = `${pct.toFixed(0)}%`;
+    const mm = String(Math.floor(state.recElapsedS / 60)).padStart(2, '0');
+    const ss = (state.recElapsedS % 60).toFixed(1).padStart(4, '0');
+    label.textContent = '正在内录系统声音…';
+    timeEl.textContent = `${mm}:${ss}`;
+    playStop.classList.add('hidden');
+    recCancel.classList.remove('hidden');
+    recStop.classList.remove('hidden');
+    return;
+  }
+  recCancel.classList.add('hidden');
+  recStop.classList.add('hidden');
+
+  if (state.dereverbing) {
+    strip.className = 'progress-strip playing';
+    fill.style.width = `${Math.round(Math.min(Math.max(state.dereverbPct, 0.02), 1) * 100)}%`;
+    label.textContent = state.dereverbLabel || '正在 AI 去回响…';
+    timeEl.textContent = `${Math.round(Math.min(Math.max(state.dereverbPct, 0), 1) * 100)}%`;
+    playStop.classList.add('hidden');
+    return;
+  }
+
+  const isDone = performance.now() < state.doneFlashUntil;
+  if (state.playStartedAt && state.playTotalMs > 0) {
+    const elapsed = performance.now() - state.playStartedAt;
+    const ratio = Math.min(Math.max(elapsed / state.playTotalMs, 0), 1);
+    const remain = Math.max((state.playTotalMs - elapsed) / 1000, 0);
+    strip.className = 'progress-strip playing';
+    fill.style.width = `${(ratio * 100).toFixed(1)}%`;
+    label.textContent = state.playActiveLabel || `正在播放 ${snap?.playing_pack || ''}`;
+    timeEl.textContent = `剩余 ${remain.toFixed(1)}s`;
+    playStop.classList.remove('hidden');
+    if (state.playActiveKind === 'slice' && state.waveform?.duration_s > 0) {
+      const t = state.trimStart + ratio * (state.trimEnd - state.trimStart);
+      state.playheadRatio = Math.min(Math.max(t / state.waveform.duration_s, 0), 1);
+    } else {
+      state.playheadRatio = ratio;
+    }
+    if (!state.inSettings) drawWaveform();
+    return;
+  }
+  playStop.classList.add('hidden');
+
+  state.playheadRatio = null;
+  if (isDone) {
+    strip.className = 'progress-strip done';
+    fill.style.width = '100%';
+    label.textContent = '✓ 播放完毕，可以松开发送';
+    timeEl.textContent = '';
+    return;
+  }
+
+  strip.className = 'progress-strip';
+  fill.style.width = '0%';
+  if (snap?.mode_on && snap?.mic_is_cable && snap?.stream_ok) {
+    label.textContent = `就绪 · 按 ${fmtCombo(snap.hotkeys.play)} 直接播放`;
+    timeEl.textContent = snap.packs[snap.pack_idx] ? `${snap.packs[snap.pack_idx].duration_s.toFixed(2)}s` : '';
+  } else if (snap?.cable_ready) {
+    label.textContent = `当前真麦 · 按 ${fmtCombo(snap.hotkeys.play)} 自动切虚拟麦并播放`;
+    timeEl.textContent = snap.packs[snap.pack_idx] ? `${snap.packs[snap.pack_idx].duration_s.toFixed(2)}s` : '';
+  } else {
+    label.textContent = '未检测到 VB-Cable 虚拟声卡';
+    timeEl.textContent = '';
+  }
+}
+
+// ============================================================ 状态渲染
+function renderStatusPill(snap) {
+  const isDone = performance.now() < state.doneFlashUntil;
+  let pillCls = 'slate';
+  let pillText = '真实麦克风';
+  if (snap.error) {
+    if (snap.error.includes('已自动恢复')) {
+      pillCls = 'amber';
+      pillText = '已自动恢复';
+    } else {
+      pillCls = 'red';
+      pillText = '语音包不可用';
+    }
+  } else if (snap.recording) {
+    pillCls = 'red playing';
+    pillText = '系统内录中';
+  } else if (snap.playing) {
+    pillCls = 'green playing';
+    pillText = '正在播放…';
+  } else if (snap.previewing && snap.preview_kind !== 'monitor') {
+    pillCls = 'green playing';
+    pillText = '正在试听…';
+  } else if (isDone && snap.mode_on) {
+    pillCls = 'green';
+    pillText = '✓ 已播完';
+  } else if (snap.mode_on && snap.stream_ok && snap.mic_is_cable) {
+    pillCls = 'green';
+    pillText = '语音包 · CABLE';
+  } else if (snap.mode_on) {
+    pillCls = 'red';
+    pillText = '语音包异常';
+  }
+
+  $('status-pill').className = `status-pill ${pillCls}`;
+  $('status-text').textContent = pillText;
+}
+
+function renderSnapshot(snap) {
+  const prevIdx = state.snap?.pack_idx;
+  state.snap = snap;
+  state.recording = Boolean(snap.recording);
+
+  const btnRec = $('btn-record');
+  btnRec.classList.toggle('recording', state.recording);
+  $('btn-record-label').textContent = state.recording ? '停止' : '内录';
+  $('btn-import').disabled = state.recording;
+
+  renderStatusPill(snap);
+
+  // 低调路由切换按钮（日常不用点，只在临时开麦语音通话时切换真麦）
+  const btnMode = $('btn-mode');
+  btnMode.disabled = Boolean(snap.transitioning);
+  if (snap.transitioning) {
+    btnMode.textContent = '切换中…';
+  } else if (snap.mode_on) {
+    btnMode.textContent = '临时真麦';
+    btnMode.className = 'btn btn-ghost btn-sm';
+  } else {
+    btnMode.textContent = '切虚拟麦';
+    btnMode.className = 'btn btn-secondary btn-sm';
+  }
+
+  // 左侧列表（原地 diff，避免重建 DOM 破坏双击与滚动）
+  $('pack-count').textContent = snap.packs.length;
+  const listEl = $('pack-list');
+  const listSig = snap.packs
+    .map((p) => `${p.index}:${p.name}:${p.duration_s}:${p.adapted ? 1 : 0}:${p.short ? 1 : 0}`)
+    .join('|');
+  if (listSig !== state.packListSig) {
+    state.packListSig = listSig;
+    listEl.innerHTML = '';
+    snap.packs.forEach((p) => {
+      const item = document.createElement('div');
+      item.className = 'pack-item';
+      item.dataset.idx = String(p.index);
+      item.setAttribute('role', 'option');
+      const tags = [`${p.duration_s.toFixed(2)}s`];
+      if (p.adapted) tags.push('已适配');
+      item.innerHTML = `
+        <div class="pack-item-name"></div>
+        <div class="pack-item-meta">
+          <span>${tags.join(' · ')}</span>
+          ${p.short ? '<span class="tag-short">过短</span>' : ''}
+        </div>`;
+      item.querySelector('.pack-item-name').textContent = p.name;
+      item.addEventListener('click', () => invoke('select_pack', { index: p.index }));
+      item.addEventListener('dblclick', () => invoke('toggle_preview'));
+      item.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        invoke('select_pack', { index: p.index });
+        openCtxMenu(e.clientX, e.clientY, p.index);
+      });
+      listEl.appendChild(item);
+    });
+  }
+  listEl.querySelectorAll('.pack-item').forEach((el) => {
+    const active = Number(el.dataset.idx) === snap.pack_idx;
+    el.classList.toggle('active', active);
+    el.setAttribute('aria-selected', String(active));
+  });
+
+  // 主角区（极简：只保留时长与已适配微信，不展示 dBFS 极客参数）
+  const pack = snap.packs[snap.pack_idx] || null;
+  const hasPacks = snap.packs.length > 0;
+  const canSend = hasPacks && snap.cable_ready && !snap.transitioning;
+  $('btn-prev').disabled = snap.packs.length <= 1;
+  $('btn-next').disabled = snap.packs.length <= 1;
+  const btnPlay = $('btn-play');
+  if (snap.playing) {
+    btnPlay.disabled = false;
+    btnPlay.textContent = '停止';
+    btnPlay.className = 'btn btn-danger btn-sm';
+    btnPlay.title = `立即停止播放与耳返（也可再按 ${fmtCombo(snap.hotkeys.play)}）`;
+  } else {
+    btnPlay.disabled = !canSend;
+    btnPlay.textContent = '播放';
+    btnPlay.className = 'btn btn-emerald btn-sm';
+    btnPlay.title = canSend
+      ? snap.mode_on
+        ? `播放当前语音包（同步耳返与虚拟麦，${fmtCombo(snap.hotkeys.play)}）`
+        : `将自动切到虚拟麦并播放（${fmtCombo(snap.hotkeys.play)}）`
+      : '请先安装并启用 VB-Cable 虚拟声卡';
+  }
+  $('btn-trim-preview').disabled = !hasPacks;
+  $('btn-trim-save').disabled = !hasPacks;
+  $('btn-export-wav').disabled = !hasPacks;
+
+  if (pack) {
+    $('hero-index').textContent = `${snap.pack_idx + 1} / ${snap.packs.length}`;
+    $('hero-name').textContent = pack.name;
+    const meta = [`${pack.duration_s.toFixed(2)}s`];
+    if (pack.adapted) meta.push('已适配微信');
+    if (pack.short) meta.push('时长偏短');
+    $('hero-meta').textContent = meta.join('  ·  ');
+  } else {
+    $('hero-index').textContent = '0 / 0';
+    $('hero-name').textContent = '暂无语音包';
+    $('hero-meta').textContent = '点击左侧「+ 导入」或「● 内录」添加';
+  }
+
+  $('btn-trim-preview').textContent = snap.previewing && snap.preview_kind === 'slice' ? '停止试听' : '试听选段';
+
+  // 提醒/错误条
+  const alertEl = $('alert-box');
+  if (snap.error) {
+    alertEl.textContent = snap.error;
+    alertEl.className = `alert-box ${snap.error.includes('已自动恢复') ? 'notice' : 'error'}`;
+  } else if (snap.notice) {
+    alertEl.textContent = snap.notice;
+    alertEl.className = 'alert-box notice';
+  } else {
+    alertEl.className = 'alert-box hidden';
+  }
+
+  // 设备栏
+  $('device-name').textContent = snap.mic_name || '（未知设备）';
+  const dBadge = $('device-badge');
+  if (snap.mic_is_cable) {
+    dBadge.textContent = 'CABLE 虚拟麦';
+    dBadge.className = 'badge badge-green';
+  } else if (snap.mode_on) {
+    dBadge.textContent = '真麦 · 异常';
+    dBadge.className = 'badge badge-amber';
+  } else {
+    dBadge.textContent = '真麦';
+    dBadge.className = 'badge badge-slate';
+  }
+
+  // 更新设置页数据（响度仪、快捷键、开关、延迟）
+  renderSettings(snap, pack);
+
+  // 同步进度条
+  syncPlaybackProgress(snap);
+
+  // 波形加载
+  if (pack && (prevIdx !== snap.pack_idx || !state.waveform || state.waveform.name !== pack.name)) {
+    loadWaveform(snap.pack_idx);
+  } else if (!pack) {
+    state.waveform = null;
+    drawWaveform();
+  }
+}
+
+// ============================================================ 设置页渲染与交互
+function modelReady(snap, id) {
+  return (snap?.models || []).find((m) => m.id === id)?.ready === true;
+}
+function fmtMB(bytes) { return bytes ? `${(bytes / 1024 / 1024).toFixed(0)}MB` : ''; }
+function renderModels(snap) {
+  const list = $('model-list');
+  if (!list) return;
+  list.innerHTML = '';
+  for (const m of snap?.models || []) {
+    const row = document.createElement('div'); row.className = 'model-row';
+    const copy = document.createElement('div'); copy.className = 'setting-copy';
+    const title = document.createElement('div'); title.className = 'setting-title';
+    title.textContent = `${m.name}${m.size_bytes ? ` (${fmtMB(m.size_bytes)})` : ''}`;
+    const desc = document.createElement('div'); desc.className = 'setting-desc';
+    const srcLine = document.createElement('small');
+    srcLine.textContent = m.current_source ? `当前源：${m.current_source}` : '';
+    const errLine = document.createElement('small');
+    if (m.error) {
+      errLine.textContent = (m.error.includes('哈希') || m.error.includes('校验')) ? `校验未通过，已拒用：${m.error}` : m.error;
+      errLine.style.cssText = 'color:#e5484d;font-weight:600';
+    }
+    desc.append(srcLine, errLine); copy.append(title, desc);
+    const ctrl = document.createElement('div'); ctrl.className = 'setting-ctrl';
+    if (m.ready) {
+      const ok = document.createElement('span'); ok.textContent = '✓ 已就绪';
+      ok.style.cssText = 'color:#2f9e44;font-weight:600'; ctrl.appendChild(ok);
+    } else {
+      const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'seg-btn';
+      btn.disabled = Boolean(m.downloading);
+      btn.textContent = m.downloading ? '下载中，请稍候…' : (m.error ? '重试下载' : '下载');
+      btn.style.opacity = m.downloading ? '0.6' : '1';
+      btn.addEventListener('click', async () => {
+        await invoke('download_model', { modelId: m.id }).catch((e) => showToast(String(e), true));
+      });
+      ctrl.appendChild(btn);
+    }
+    row.append(copy, ctrl); list.appendChild(row);
+  }
+  const srcList = $('model-source-list');
+  if (srcList) {
+    srcList.innerHTML = '';
+    for (const src of snap?.model_sources || []) {
+      const line = document.createElement('div'); line.className = 'setting-desc';
+      line.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:4px';
+      const label = document.createElement('span');
+      label.textContent = src.is_official ? `${src.label} (官方源，置顶不可删)` : (src.label || src.url);
+      label.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      label.title = src.url || src.label || '';
+      line.appendChild(label);
+      if (src.deletable) {
+        const del = document.createElement('button'); del.type = 'button'; del.className = 'seg-btn'; del.textContent = '删除';
+        del.addEventListener('click', async () => {
+          await invoke('remove_model_source', { url: src.url }).catch((e) => showToast(String(e), true));
+        });
+        line.appendChild(del);
+      }
+      srcList.appendChild(line);
+    }
+  }
+}
+function renderZipList() {
+  const list = $('zip-list'); if (!list) return;
+  const items = state.zipPreview?.items || [];
+  list.innerHTML = '';
+  items.forEach((it, i) => {
+    const row = document.createElement('div');
+    row.className = 'zip-row' + (it.supported ? '' : ' unsupported');
+    const chk = document.createElement('input');
+    chk.type = 'checkbox'; chk.className = 'zip-check'; chk.dataset.idx = String(i);
+    chk.checked = Boolean(it.supported); chk.disabled = !it.supported || state.zipImporting;
+    chk.addEventListener('change', syncZipCount);
+    const meta = document.createElement('span'); meta.className = 'modal-desc';
+    const dur = typeof it.duration_s === 'number' && it.duration_s > 0 ? ` · ${it.duration_s.toFixed(1)}s` : '';
+    meta.textContent = it.supported ? `${it.format}${dur}` : `${it.format} · 不支持：${it.reason || '未知原因'}`;
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.className = 'zip-name-input'; inp.dataset.idx = String(i);
+    inp.value = it.suggested_name || ''; inp.disabled = !it.supported || state.zipImporting; inp.title = it.file_name;
+    const res = document.createElement('span'); res.className = 'zip-result'; res.id = `zip-result-${i}`;
+    row.append(chk, meta, inp, res); list.appendChild(row);
+  });
+  syncZipCount();
+}
+function syncZipCount() {
+  const items = state.zipPreview?.items || [];
+  const supported = items.filter((it) => it.supported).length;
+  const checks = [...document.querySelectorAll('.zip-check')].filter((c) => !c.disabled);
+  const checked = checks.filter((c) => c.checked).length;
+  const all = $('zip-select-all'); const count = $('zip-count'); const btn = $('btn-zip-import');
+  if (count) count.textContent = `已选 ${checked} / 共 ${items.length} 个 (可导入 ${supported} 个)`;
+  if (all) {
+    all.checked = supported > 0 && checked === supported;
+    all.indeterminate = checked > 0 && checked < supported;
+    all.disabled = supported === 0 || state.zipImporting;
+  }
+  if (btn) btn.disabled = checked === 0 || state.zipImporting;
+}
+function openZipModal(preview) {
+  state.zipPreview = preview; state.zipImporting = false;
+  $('zip-modal').classList.remove('hidden'); renderZipList();
+}
+function closeZipModal() {
+  state.zipPreview = null; state.zipImporting = false;
+  $('zip-modal').classList.add('hidden');
+}
+function renderSettings(snap, pack) {
+  $('chk-monitor').checked = Boolean(snap.monitor_during_play);
+  $('chk-done-beep').checked = Boolean(snap.play_done_beep);
+  $('chk-done-toast').checked = Boolean(snap.play_done_toast);
+  $('chk-auto-return').checked = Boolean(snap.auto_return_real_mic);
+  $('chk-adapt').checked = Boolean(snap.wechat_adapt);
+  $('chk-autofix').checked = Boolean(snap.auto_fix_cable_format);
+  renderModels(snap);
+  if (document.activeElement !== $('input-preroll')) {
+    $('input-preroll').value = String(Math.round(snap.pre_roll_ms));
+  }
+
+  document.querySelectorAll('#rms-presets .seg-btn').forEach((btn) => {
+    const active = snap.loudness_preset
+      ? btn.dataset.preset === snap.loudness_preset
+      : Math.abs(Number(btn.dataset.rms) - snap.target_rms_dbfs) < 0.6 && Math.abs(Number(btn.dataset.peak || -3) - (snap.peak_ceiling_dbfs ?? -3)) < 0.3;
+    btn.classList.toggle('active', active);
+  });
+  const rmsSlider = $('rms-custom');
+  const isNative = snap.loudness_preset === 'native';
+  if (rmsSlider && document.activeElement !== rmsSlider) {
+    rmsSlider.value = String(Math.round(snap.target_rms_dbfs));
+  }
+  const peakSlider = $('peak-custom');
+  if (peakSlider && document.activeElement !== peakSlider) {
+    peakSlider.value = String(snap.peak_ceiling_dbfs ?? -3);
+  }
+  for (const sl of [rmsSlider, peakSlider]) {
+    if (sl) { sl.disabled = isNative; sl.style.opacity = isNative ? '0.4' : '1'; }
+  }
+  const nativeHint = $('rms-native-hint');
+  if (nativeHint) nativeHint.style.display = isNative ? '' : 'none';
+  const cfgWarn = $('config-source-warn');
+  if (cfgWarn) {
+    const ok = snap.config_source_ok !== false;
+    cfgWarn.style.display = '';
+    cfgWarn.style.color = ok ? '#2f9e44' : '#d97706';
+    cfgWarn.style.fontWeight = ok ? '600' : '400';
+    cfgWarn.textContent = ok ? '✓ 设置文件已确认' : '设置文件待确认，点任意档位保存一次即可';
+  }
+  const rmsCur = $('rms-current');
+  if (rmsCur) {
+    if (snap.loudness_preset === 'native') {
+      rmsCur.textContent = '当前：原生直推（未经适配，破音风险自担）';
+    } else {
+      const presetLabel = { steady: '稳妥档', clear: '清晰档', lively: '带劲档', loud: '响亮档' }[snap.loudness_preset] || '自定义';
+      rmsCur.textContent = `当前：${snap.target_rms_dbfs} dBFS · 峰值封顶 ${snap.peak_ceiling_dbfs ?? -3} dBFS（${presetLabel}）`;
+    }
+  }
+  const curAiDev = snap.ai_device || 'gpu';
+  document.querySelectorAll('#ai-device-presets .seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.dev === curAiDev);
+  });
+
+  if (snap.last_play) {
+    $('settings-latency').textContent =
+      `首帧 ${snap.last_play.trigger_to_first_frame_ms.toFixed(0)} ms · 预计出声 ${snap.last_play.estimated_audible_onset_ms.toFixed(0)} ms · 欠载 ${snap.last_play.underflows}`;
+  } else {
+    $('settings-latency').textContent = '暂无播放记录';
+  }
+  $('settings-root').textContent = snap.data_root || '';
+  $('settings-root').title = snap.data_root || '';
+
+  // 快捷键行
+  const hk = snap.hotkeys;
+  const sig = `${state.capturingAction || ''}|${hk.play}|${hk.preview}|${hk.record}|${hk.prev_pack}|${hk.next_pack}|${hk.toggle_mode}|${hk.quit}`;
+  if (sig !== state.hotkeySig) {
+    state.hotkeySig = sig;
+    const container = $('settings-hotkeys');
+    container.innerHTML = '';
+    HOTKEY_ROWS.forEach((row) => {
+      const div = document.createElement('div');
+      div.className = 'setting-row';
+      const isCap = state.capturingAction === row.action;
+      div.innerHTML = `
+        <div class="setting-copy">
+          <div class="setting-title">${row.title}</div>
+          <div class="setting-desc">${row.desc}</div>
+        </div>
+        <button type="button" class="keycap${isCap ? ' capturing' : ''}">${isCap ? '按键…' : fmtCombo(hk[row.action])}</button>
+      `;
+      const btn = div.querySelector('button');
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        startCapture(row.action);
+      });
+      container.appendChild(div);
+    });
+  }
+
+  // 专业响度表（仅设置页展示）
+  $('settings-peak-text').textContent = pack ? `峰值 ${pack.peak_dbfs.toFixed(1)} dBFS` : '—';
+  renderMeterSummary(pack, snap.target_rms_dbfs);
+  if (state.inSettings) {
+    drawMeter(pack?.rms_dbfs ?? null, pack?.orig_rms_dbfs ?? null, Boolean(pack?.adapted), snap.target_rms_dbfs);
+  }
+}
+
+function toggleSettings(on) {
+  state.inSettings = on;
+  $('app').classList.toggle('in-settings', on);
+  $('btn-settings').classList.toggle('active', on);
+  $('btn-settings-icon').classList.toggle('hidden', on);
+  $('btn-back-icon').classList.toggle('hidden', !on);
+  $('btn-settings-label').textContent = on ? '返回' : '设置';
+  if (!on && state.capturingAction) stopCapture();
+  requestAnimationFrame(() => {
+    if (on && state.snap) {
+      const p = state.snap.packs[state.snap.pack_idx] || null;
+      drawMeter(p?.rms_dbfs ?? null, p?.orig_rms_dbfs ?? null, Boolean(p?.adapted), state.snap.target_rms_dbfs);
+    } else {
+      drawWaveform();
+    }
+  });
+}
+
+// ============================================================ 快捷键录制
+async function startCapture(action) {
+  if (state.capturingAction === action) {
+    await stopCapture();
+    return;
+  }
+  state.capturingAction = action;
+  await invoke('set_hotkeys_paused', { paused: true });
+  if (state.snap) renderSettings(state.snap, state.snap.packs[state.snap.pack_idx] || null);
+}
+
+async function stopCapture() {
+  if (!state.capturingAction) return;
+  state.capturingAction = null;
+  await invoke('set_hotkeys_paused', { paused: false });
+  if (state.snap) renderSettings(state.snap, state.snap.packs[state.snap.pack_idx] || null);
+}
+
+window.addEventListener('click', () => {
+  closeCtxMenu();
+  if (state.capturingAction) stopCapture();
+});
+
+window.addEventListener('contextmenu', (e) => {
+  // 禁用 WebView2 默认右键「另存为网页/检查」，避免误触弹出 html 保存框
+  if (e.target.tagName !== 'INPUT') e.preventDefault();
+});
+
+window.addEventListener('keydown', async (e) => {
+  if (state.capturingAction) {
+    e.preventDefault();
+    e.stopPropagation();
+    const combo = comboFromKeyEvent(e);
+    if (!combo) return;
+    const act = state.capturingAction;
+    if (combo === 'esc') {
+      await stopCapture();
+      showToast('已取消录制');
+      return;
+    }
+    state.capturingAction = null;
+    state.hotkeySig = '';
+    try {
+      await invoke('update_hotkey', { action: act, combo });
+      await invoke('set_hotkeys_paused', { paused: false });
+      showToast(`快捷键已更新：${fmtCombo(combo)}`);
+    } catch (err) {
+      await invoke('set_hotkeys_paused', { paused: false });
+      if (state.snap) renderSettings(state.snap, state.snap.packs[state.snap.pack_idx] || null);
+      showToast(String(err), true);
+    }
+    return;
+  }
+
+  // 如果正在重命名输入框里打字，放行普通按键
+  if (state.renameTargetIdx != null && e.target.id === 'rename-input') {
+    return;
+  }
+
+  // Esc 关闭右键菜单或删除确认弹框
+  if (e.key === 'Escape' && state.ctxTargetIdx != null) {
+    e.preventDefault();
+    closeCtxMenu();
+    return;
+  }
+  if (e.key === 'Escape' && state.deleteTargetIdx != null) {
+    e.preventDefault();
+    closeDeleteModal();
+    return;
+  }
+
+  // 按 Delete 键快速删除当前选中的语音包（输入框聚焦时不触发）
+  if (
+    e.key === 'Delete' &&
+    e.target.tagName !== 'INPUT' &&
+    !state.inSettings &&
+    !state.recording &&
+    state.deleteTargetIdx == null &&
+    state.snap?.packs?.length
+  ) {
+    e.preventDefault();
+    openDeleteModal(state.snap.pack_idx);
+    return;
+  }
+
+  // 屏蔽浏览器默认快捷键：Ctrl+S 改为真正的导出 WAV，屏蔽 Ctrl+P/U/R/F5
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k === 's') {
+    e.preventDefault();
+    exportCurrentWav();
+    return;
+  }
+  if (((e.ctrlKey || e.metaKey) && ['p', 'u', 'r'].includes(k)) || k === 'f5') {
+    e.preventDefault();
+  }
+}, true);
+
+// ============================================================ 响度仪 Canvas（仅设置页）
+function renderMeterSummary(pack, tgt) {
+  const txtEl = $('meter-text');
+  const badgeEl = $('meter-badge');
+  if (!pack) {
+    txtEl.textContent = '—';
+    badgeEl.classList.add('hidden');
+    return;
+  }
+  if (pack.rms_dbfs == null) {
+    txtEl.textContent = '无有效语音';
+    badgeEl.classList.add('hidden');
+    return;
+  }
+  const r = pack.rms_dbfs;
+  if (pack.adapted && pack.orig_rms_dbfs != null) {
+    txtEl.textContent = `原 ${pack.orig_rms_dbfs.toFixed(1)} → 适配 ${r.toFixed(1)} dBFS`;
+  } else {
+    txtEl.textContent = `有效响度 ${r.toFixed(1)} dBFS`;
+  }
+  badgeEl.classList.remove('hidden');
+  if (r > tgt + 3) {
+    badgeEl.textContent = '可能破音';
+    badgeEl.className = 'badge badge-amber';
+  } else if (r < tgt - 3) {
+    badgeEl.textContent = '偏轻';
+    badgeEl.className = 'badge badge-amber';
+  } else if (pack.adapted && pack.orig_rms_dbfs != null && pack.orig_rms_dbfs > tgt + 3) {
+    badgeEl.textContent = '原包过响·已压低';
+    badgeEl.className = 'badge badge-amber';
+  } else if (pack.orig_rms_dbfs != null && pack.orig_rms_dbfs < tgt - 3) {
+    badgeEl.textContent = '原包过轻·已提响';
+    badgeEl.className = 'badge badge-green';
+  } else {
+    badgeEl.textContent = '响度适中';
+    badgeEl.className = 'badge badge-green';
+  }
+}
+
+function drawMeter(rms, origRms, adapted, tgt) {
+  const canvas = $('meter-canvas');
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(canvas.clientWidth || 520, 220);
+  const h = 44;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const lo = -40, hi = 0;
+  const x0 = 10, x1 = w - 10;
+  const y0 = 18, trackH = 8;
+  const xmap = (v) => x0 + (Math.min(Math.max(v, lo), hi) - lo) / (hi - lo) * (x1 - x0);
+
+  roundRect(ctx, x0, y0, x1 - x0, trackH, 4, '#ebedf0');
+  const bx0 = xmap(tgt - 3);
+  const bx1 = xmap(tgt + 3);
+  roundRect(ctx, bx0, y0, Math.max(bx1 - bx0, 2), trackH, 3, '#bbf7d0');
+  const xt = xmap(tgt);
+  ctx.fillStyle = '#10b981';
+  ctx.fillRect(xt - 1, y0 - 2, 2, trackH + 4);
+  ctx.font = '600 10px "Microsoft YaHei UI", system-ui, sans-serif';
+  ctx.fillStyle = '#047857';
+  ctx.textAlign = xt < x0 + 40 ? 'left' : xt > x1 - 40 ? 'right' : 'center';
+  ctx.fillText(`目标 ${tgt}`, xt, 11);
+
+  ctx.font = '10px "Microsoft YaHei UI", system-ui, sans-serif';
+  for (const v of [-40, -30, -20, -10, 0]) {
+    const xv = xmap(v);
+    ctx.fillStyle = '#d1d5db';
+    ctx.fillRect(xv - 0.5, y0 + trackH + 2, 1, 4);
+    ctx.fillStyle = '#71717a';
+    ctx.textAlign = v === -40 ? 'left' : v === 0 ? 'right' : 'center';
+    ctx.fillText(String(v), xv, y0 + trackH + 15);
+  }
+
+  if (rms == null) return;
+  const warn = rms > tgt + 3 || rms < tgt - 3;
+  const xr = xmap(rms);
+  roundRect(ctx, x0, y0 + 2.5, Math.max(xr - x0, 2), 3, 1.5, warn ? '#d97706' : '#10b981');
+
+  if (adapted && origRms != null) {
+    const xo = xmap(origRms);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(xo - 1, y0 - 4, 2, trackH + 8);
+  }
+  roundRect(ctx, xr - 2.5, y0 - 4, 5, trackH + 8, 2.5, warn ? '#d97706' : '#18181b');
+}
+
+// ============================================================ 波形剪辑 Canvas（含播放进度扫线）
+async function loadWaveform(idx) {
+  const reqId = ++state.waveformReqSeq;
+  try {
+    const wf = await invoke('get_waveform', { index: idx });
+    if (reqId !== state.waveformReqSeq) return;
+    state.waveform = wf;
+    state.trimStart = 0;
+    state.trimEnd = wf.duration_s;
+    syncTrimInputs();
+    drawWaveform();
+  } catch (e) {
+    if (reqId !== state.waveformReqSeq) return;
+    state.waveform = null;
+    syncTrimInputs();
+    drawWaveform();
+  }
+}
+
+function syncTrimInputs() {
+  $('input-start').value = state.trimStart.toFixed(2);
+  $('input-end').value = state.trimEnd.toFixed(2);
+  const dur = state.waveform?.duration_s || 0;
+  $('trim-range-label').textContent = dur > 0
+    ? `已选 ${(state.trimEnd - state.trimStart).toFixed(2)}s / 共 ${dur.toFixed(2)}s`
+    : '—';
+  const atFull = dur <= 0 || (state.trimStart <= 0.01 && Math.abs(dur - state.trimEnd) <= 0.01);
+  $('btn-trim-reset').disabled = atFull;
+}
+
+function waveGeom(w) {
+  return { x0: 14, x1: w - 14 };
+}
+
+function drawWaveform() {
+  const canvas = $('wave-canvas');
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(canvas.clientWidth || 520, 220);
+  const h = Math.max(canvas.clientHeight || 140, 100);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  roundRect(ctx, 0.5, 0.5, w - 1, h - 1, 9, '#f4f5f7', '#e4e6eb');
+
+  const wf = state.waveform;
+  if (!wf || !wf.duration_s || !wf.peaks?.length) {
+    ctx.font = '12px "Microsoft YaHei UI", system-ui, sans-serif';
+    ctx.fillStyle = '#71717a';
+    ctx.textAlign = 'center';
+    ctx.fillText('暂无波形数据', w / 2, h / 2 + 4);
+    return;
+  }
+
+  const { x0, x1 } = waveGeom(w);
+  const topY = 26;
+  const botY = h - 26;
+  const midY = (topY + botY) / 2;
+  const halfH = Math.max((botY - topY) / 2 - 4, 10);
+  const dur = wf.duration_s;
+  const xOf = (t) => x0 + Math.min(Math.max(t / dur, 0), 1) * (x1 - x0);
+  const xs = xOf(state.trimStart);
+  const xe = xOf(state.trimEnd);
+
+  if (xe > xs) {
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.11)';
+    ctx.fillRect(xs, topY - 4, xe - xs, botY - topY + 8);
+  }
+
+  // 播放进度暗绿扫过遮罩
+  if (state.playheadRatio != null) {
+    const px = x0 + Math.min(Math.max(state.playheadRatio, 0), 1) * (x1 - x0);
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.18)';
+    ctx.fillRect(x0, topY - 4, px - x0, botY - topY + 8);
+  }
+
+  ctx.fillStyle = '#e4e6eb';
+  ctx.fillRect(x0, midY - 0.5, x1 - x0, 1);
+
+  const span = x1 - x0;
+  const step = 4.2;
+  const cols = Math.floor(span / step);
+  const peaks = wf.peaks;
+  for (let i = 0; i < cols; i++) {
+    const cx = x0 + i * step + 1.5;
+    const t = (cx - x0) / span * dur;
+    const idx0 = Math.min(Math.floor(t / dur * peaks.length), peaks.length - 1);
+    const amp = Math.min(Math.max(peaks[idx0], 0), 1);
+    const bh = Math.max(2, Math.pow(amp, 0.82) * halfH);
+    const inside = t >= state.trimStart && t <= state.trimEnd;
+    roundRect(ctx, cx - 1.1, midY - bh, 2.2, bh * 2, 1.1, inside ? '#10b981' : '#cbd5e1');
+  }
+
+  // 播放进度指针（深炭黑细竖线）
+  if (state.playheadRatio != null) {
+    const px = x0 + Math.min(Math.max(state.playheadRatio, 0), 1) * (x1 - x0);
+    ctx.fillStyle = '#18181b';
+    ctx.fillRect(px - 1, topY - 8, 2, botY - topY + 14);
+  }
+
+  const stepS = dur <= 3 ? 0.5 : dur <= 10 ? 1 : dur <= 25 ? 2 : 5;
+  ctx.font = '10px "Microsoft YaHei UI", system-ui, sans-serif';
+  for (let t = 0; t <= dur + 0.001; t += stepS) {
+    const xv = xOf(t);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(xv - 0.5, botY + 4, 1, 4);
+    ctx.fillStyle = '#71717a';
+    ctx.textAlign = t === 0 ? 'left' : t >= dur - 0.05 ? 'right' : 'center';
+    ctx.fillText(`${Number(t.toFixed(1))}s`, xv, h - 7);
+  }
+
+  const drawHandle = (xv, label, isStart) => {
+    ctx.fillStyle = '#10b981';
+    ctx.fillRect(xv - 1, topY - 6, 2, botY - topY + 12);
+    ctx.beginPath();
+    ctx.roundRect(xv - 4.5, midY - 10, 9, 20, 4.5);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#10b981';
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(xv, topY - 7, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#10b981';
+    ctx.fill();
+    ctx.font = '700 10px "Microsoft YaHei UI", system-ui, sans-serif';
+    ctx.fillStyle = '#047857';
+    if (Math.abs(xe - xs) < 52) {
+      ctx.textAlign = isStart ? 'right' : 'left';
+      ctx.fillText(label, isStart ? xv - 6 : xv + 6, topY - 11);
+    } else {
+      ctx.textAlign = xv < x0 + 22 ? 'left' : xv > x1 - 22 ? 'right' : 'center';
+      ctx.fillText(label, xv, topY - 12);
+    }
+  };
+  drawHandle(xs, `${state.trimStart.toFixed(2)}s`, true);
+  drawHandle(xe, `${state.trimEnd.toFixed(2)}s`, false);
+}
+
+function roundRect(ctx, x, y, w, h, r, fill, stroke = null) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+const waveCanvas = $('wave-canvas');
+function pointerToTime(e) {
+  const rect = waveCanvas.getBoundingClientRect();
+  const { x0, x1 } = waveGeom(rect.width);
+  const dur = state.waveform?.duration_s || 0;
+  if (dur <= 0) return 0;
+  const ratio = Math.min(Math.max((e.clientX - rect.left - x0) / (x1 - x0), 0), 1);
+  return ratio * dur;
+}
+
+waveCanvas.addEventListener('pointerdown', (e) => {
+  if (!state.waveform) return;
+  const t = pointerToTime(e);
+  state.dragging = Math.abs(t - state.trimStart) <= Math.abs(t - state.trimEnd) ? 'start' : 'end';
+  waveCanvas.setPointerCapture(e.pointerId);
+  applyDrag(t);
+});
+
+waveCanvas.addEventListener('pointermove', (e) => {
+  if (!state.dragging || !state.waveform) return;
+  applyDrag(pointerToTime(e));
+});
+
+waveCanvas.addEventListener('pointerup', () => {
+  state.dragging = null;
+});
+
+function applyDrag(t) {
+  if (state.dragging === 'start') {
+    state.trimStart = Math.min(t, state.trimEnd - 0.1);
+  } else {
+    state.trimEnd = Math.max(t, state.trimStart + 0.1);
+  }
+  state.trimStart = Math.max(0, state.trimStart);
+  state.trimEnd = Math.min(state.waveform.duration_s, state.trimEnd);
+  syncTrimInputs();
+  drawWaveform();
+}
+
+function applyInputs() {
+  if (!state.waveform) return;
+  const dur = state.waveform.duration_s;
+  let a = parseFloat($('input-start').value);
+  let b = parseFloat($('input-end').value);
+  if (Number.isNaN(a) || Number.isNaN(b)) {
+    syncTrimInputs();
+    return;
+  }
+  a = Math.min(Math.max(a, 0), dur);
+  b = Math.min(Math.max(b, 0), dur);
+  if (b - a < 0.1) {
+    showToast('选区至少需要 0.1 秒', true);
+    syncTrimInputs();
+    return;
+  }
+  state.trimStart = a;
+  state.trimEnd = b;
+  syncTrimInputs();
+  drawWaveform();
+}
+
+// ============================================================ 事件绑定
+$('input-start').addEventListener('change', applyInputs);
+$('input-end').addEventListener('change', applyInputs);
+for (const id of ['input-start', 'input-end']) {
+  $(id).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      applyInputs();
+      e.target.blur();
+    }
+  });
+}
+
+$('btn-settings').addEventListener('click', () => toggleSettings(!state.inSettings));
+$('btn-mode').addEventListener('click', () => invoke('toggle_mode'));
+$('btn-prev').addEventListener('click', () => invoke('step_pack', { delta: -1 }));
+$('btn-next').addEventListener('click', () => invoke('step_pack', { delta: 1 }));
+$('btn-play').addEventListener('click', () => invoke('play_current'));
+$('btn-play-stop').addEventListener('click', (e) => {
+  e.stopPropagation();
+  invoke('stop_playback');
+});
+
+// 底部进度条支持点击或拖动任意位置实时跳转播放（同步耳返）
+const progressStrip = $('progress-strip');
+function ratioFromProgressEvent(e) {
+  const rect = progressStrip.getBoundingClientRect();
+  if (rect.width <= 0) return 0;
+  return Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 0.995);
+}
+
+function applyProgressScrub(ratio) {
+  if (state.playStartedAt && state.playTotalMs > 0) {
+    state.playStartedAt = performance.now() - ratio * state.playTotalMs;
+    state.playheadRatio = ratio;
+    updateProgressUI();
+    invoke('seek_playback', { ratio });
+  }
+}
+
+progressStrip.addEventListener('pointerdown', (e) => {
+  if (state.recording) return;
+  if (e.target.closest('button')) return;
+  if (!state.snap?.packs?.length) return;
+  const r = ratioFromProgressEvent(e);
+  if (state.playStartedAt && state.playTotalMs > 0) {
+    state.scrubbing = true;
+    progressStrip.setPointerCapture(e.pointerId);
+    applyProgressScrub(r);
+  } else if (state.snap?.cable_ready) {
+    // 空闲时点击进度条任意位置，直接从该位置开始播放
+    state.pendingSeekRatio = r;
+    invoke('play_from_ratio', { ratio: r });
+  }
+});
+
+progressStrip.addEventListener('pointermove', (e) => {
+  if (!state.scrubbing) return;
+  applyProgressScrub(ratioFromProgressEvent(e));
+});
+
+progressStrip.addEventListener('pointerup', () => {
+  state.scrubbing = false;
+});
+progressStrip.addEventListener('pointercancel', () => {
+  state.scrubbing = false;
+});
+$('btn-refresh').addEventListener('click', async () => {
+  await invoke('refresh_packs');
+  showToast('已刷新语音包列表');
+});
+async function toggleRecord() {
+  if (state.recording) {
+    await stopAndSaveRecord();
+    return;
+  }
+  try {
+    const dev = await invoke('start_loopback_record');
+    state.recording = true;
+    state.recElapsedS = 0;
+    state.recLevel = 0;
+    state.recDevice = dev;
+    updateProgressUI();
+    showToast(`开始内录系统声音（${dev || '默认输出'}）`);
+  } catch (e) {
+    showToast(`启动内录失败：${e}`, true);
+  }
+}
+
+async function stopAndSaveRecord() {
+  try {
+    const saved = await invoke('stop_loopback_record');
+    state.recording = false;
+    state.recLevel = 0;
+    updateProgressUI();
+    if (saved && saved.name != null) {
+      openRenameModal(saved.index, saved.name, '内录完成，取个好记的名字', `已保存 ${saved.duration_s.toFixed(2)}s，可直接重命名或保留默认名`);
+    }
+  } catch (e) {
+    state.recording = false;
+    state.recLevel = 0;
+    updateProgressUI();
+    showToast(String(e), true);
+  }
+}
+
+async function exportCurrentWav() {
+  const snap = state.snap;
+  if (!snap || !snap.packs.length) return;
+  try {
+    const path = await invoke('export_pack_wav', {
+      index: snap.pack_idx,
+      startS: state.waveform ? state.trimStart : null,
+      endS: state.waveform ? state.trimEnd : null,
+    });
+    if (path) showToast(`已导出音频：${path.split(/[\\/]/).pop()}`);
+  } catch (e) {
+    showToast(`导出失败：${e}`, true);
+  }
+}
+
+function openRenameModal(index, curName, title = '重命名语音包', desc = '取个好记的名字，方便查找和发送') {
+  state.renameTargetIdx = index;
+  invoke('set_hotkeys_paused', { paused: true });
+  $('rename-modal-title').textContent = title;
+  $('rename-modal-desc').textContent = desc;
+  const inp = $('rename-input');
+  inp.value = curName || '';
+  $('rename-modal').classList.remove('hidden');
+  setTimeout(() => {
+    inp.focus();
+    inp.select();
+  }, 30);
+}
+
+function closeRenameModal() {
+  state.renameTargetIdx = null;
+  invoke('set_hotkeys_paused', { paused: false });
+  $('rename-modal').classList.add('hidden');
+}
+
+async function submitRename() {
+  const idx = state.renameTargetIdx;
+  if (idx == null) return;
+  const name = $('rename-input').value.trim();
+  if (!name) {
+    showToast('名称不能为空', true);
+    return;
+  }
+  try {
+    const finalName = await invoke('rename_pack', { index: idx, newName: name });
+    closeRenameModal();
+    showToast(`已重命名为：${finalName}`);
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+
+function openDeleteModal(targetIdx = null) {
+  const snap = state.snap;
+  const idx = targetIdx != null ? targetIdx : snap?.pack_idx;
+  const pack = snap?.packs[idx];
+  if (!pack) return;
+  state.deleteTargetIdx = idx;
+  $('delete-modal-desc').textContent = `确定删除「${pack.name}」吗？将同时清理源文件和适配缓存。`;
+  $('delete-modal').classList.remove('hidden');
+}
+
+function closeDeleteModal() {
+  state.deleteTargetIdx = null;
+  $('delete-modal').classList.add('hidden');
+}
+
+async function confirmDelete() {
+  const idx = state.deleteTargetIdx;
+  if (idx == null) return;
+  try {
+    await invoke('delete_pack', { index: idx });
+    closeDeleteModal();
+    showToast('已删除语音包');
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+
+function openCtxMenu(x, y, idx) {
+  state.ctxTargetIdx = idx;
+  const showVocals = modelReady(state.snap, 'kim_vocal');
+  const showDereverb = modelReady(state.snap, 'uvr_dereverb');
+  if ($('ctx-vocals')) $('ctx-vocals').classList.toggle('hidden', !showVocals);
+  if ($('ctx-dereverb')) $('ctx-dereverb').classList.toggle('hidden', !showDereverb);
+  if ($('ctx-ai-sep')) $('ctx-ai-sep').classList.toggle('hidden', !(showVocals || showDereverb));
+  const menu = $('ctx-menu');
+  menu.classList.remove('hidden');
+  const mw = menu.offsetWidth || 152;
+  const mh = menu.offsetHeight || 180;
+  const left = Math.min(x, window.innerWidth - mw - 8);
+  const top = Math.min(y, window.innerHeight - mh - 8);
+  menu.style.left = `${Math.max(8, left)}px`;
+  menu.style.top = `${Math.max(8, top)}px`;
+}
+
+function closeCtxMenu() {
+  state.ctxTargetIdx = null;
+  $('ctx-menu').classList.add('hidden');
+}
+
+$('ctx-menu').addEventListener('click', (e) => {
+  const btn = e.target.closest('.ctx-item');
+  if (!btn) return;
+  const act = btn.dataset.act;
+  const idx = state.ctxTargetIdx;
+  closeCtxMenu();
+  if (idx == null || !state.snap) return;
+  const pack = state.snap.packs[idx];
+  if (!pack) return;
+  if (act === 'preview') invoke('toggle_preview');
+  else if (act === 'vocals') {
+    if (state.dereverbing) {
+      showToast('正在执行 AI 音频处理，请稍候…', true);
+      return;
+    }
+    invoke('extract_vocals_pack', { index: idx }).catch((err) => showToast(String(err), true));
+  }
+  else if (act === 'dereverb') {
+    if (state.dereverbing) {
+      showToast('正在执行 AI 音频处理，请稍候…', true);
+      return;
+    }
+    invoke('dereverb_pack', { index: idx }).catch((err) => showToast(String(err), true));
+  }
+  else if (act === 'play') invoke('play_current');
+  else if (act === 'rename') openRenameModal(idx, pack.name);
+  else if (act === 'export') exportCurrentWav();
+  else if (act === 'delete') openDeleteModal(idx);
+});
+
+$('hero-name').addEventListener('contextmenu', (e) => {
+  const snap = state.snap;
+  if (!snap || !snap.packs.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openCtxMenu(e.clientX, e.clientY, snap.pack_idx);
+});
+
+$('btn-rename-cancel').addEventListener('click', closeRenameModal);
+$('btn-rename-ok').addEventListener('click', submitRename);
+$('rename-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') submitRename();
+  else if (e.key === 'Escape') closeRenameModal();
+});
+$('btn-delete-cancel').addEventListener('click', closeDeleteModal);
+$('btn-delete-ok').addEventListener('click', confirmDelete);
+$('btn-export-wav').addEventListener('click', exportCurrentWav);
+
+async function cancelRecord() {
+  await invoke('cancel_loopback_record');
+  state.recording = false;
+  state.recLevel = 0;
+  updateProgressUI();
+  showToast('已取消本次内录');
+}
+
+$('btn-record').addEventListener('click', toggleRecord);
+$('btn-rec-stop').addEventListener('click', stopAndSaveRecord);
+$('btn-rec-cancel').addEventListener('click', cancelRecord);
+
+$('btn-import').addEventListener('click', async () => {
+  try {
+    const added = await invoke('import_packs');
+    if (added && added.length) showToast(`已导入 ${added.length} 个语音包`);
+  } catch (e) {
+    showToast(`导入失败：${e}`, true);
+  }
+});
+$('btn-trim-preview').addEventListener('click', async () => {
+  try {
+    await invoke('preview_slice', { startS: state.trimStart, endS: state.trimEnd });
+  } catch (e) {
+    showToast(String(e), true);
+  }
+});
+$('btn-trim-reset').addEventListener('click', () => {
+  if (!state.waveform) return;
+  state.trimStart = 0;
+  state.trimEnd = state.waveform.duration_s;
+  syncTrimInputs();
+  drawWaveform();
+});
+$('btn-trim-save').addEventListener('click', async () => {
+  try {
+    const name = await invoke('save_trim', { startS: state.trimStart, endS: state.trimEnd });
+    showToast(`已另存为 ${name}`);
+  } catch (e) {
+    showToast(String(e), true);
+  }
+});
+
+// 设置项保存
+$('chk-monitor').addEventListener('change', async (e) => {
+  await invoke('update_audio_settings', { monitorDuringPlay: e.target.checked });
+  showToast(e.target.checked ? '已开启播放时耳返' : '已关闭播放时耳返');
+});
+$('chk-done-toast').addEventListener('change', async (e) => {
+  await invoke('update_audio_settings', { playDoneToast: e.target.checked });
+  showToast(e.target.checked ? '已开启桌面右下角通知' : '已关闭桌面右下角通知');
+});
+$('btn-test-toast').addEventListener('click', () => invoke('test_done_toast'));
+$('chk-done-beep').addEventListener('change', async (e) => {
+  await invoke('update_audio_settings', { playDoneBeep: e.target.checked });
+  showToast(e.target.checked ? '已开启播完提示音' : '已关闭播完提示音');
+});
+$('btn-test-chime').addEventListener('click', () => invoke('test_done_chime'));
+$('chk-auto-return').addEventListener('change', async (e) => {
+  await invoke('update_audio_settings', { autoReturnRealMic: e.target.checked });
+  showToast(e.target.checked ? '已开启播完自动切回真麦（实验性）' : '已切换为开软件常驻虚拟麦');
+});
+$('chk-adapt').addEventListener('change', async (e) => {
+  await invoke('update_audio_settings', { wechatAdapt: e.target.checked });
+  showToast(e.target.checked ? '已开启微信音频适配' : '已关闭微信音频适配');
+});
+$('chk-autofix').addEventListener('change', async (e) => {
+  await invoke('update_audio_settings', { autoFixCableFormat: e.target.checked });
+  showToast(e.target.checked ? '下次启动将自动统一格式' : '已关闭自动修改端点格式');
+});
+$('input-preroll').addEventListener('change', async (e) => {
+  const v = Math.min(Math.max(parseFloat(e.target.value) || 0, 0), 200);
+  await invoke('update_audio_settings', { preRollMs: v });
+  showToast(`前置缓冲已设为 ${Math.round(v)} ms`);
+});
+document.querySelectorAll('#rms-presets .seg-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    if (btn.dataset.preset === 'native') {
+      await invoke('update_audio_settings', { loudnessPreset: 'native' });
+      showToast('已切原生直推：未经适配，破音风险自担');
+      return;
+    }
+    const v = Number(btn.dataset.rms);
+    const peak = Number(btn.dataset.peak || -3);
+    await invoke('update_audio_settings', { targetRmsDbfs: v, peakCeilingDbfs: peak, loudnessPreset: btn.dataset.preset || 'custom' });
+    showToast(`目标响度已切至 ${v} dBFS · 峰值封顶 ${peak} dBFS`);
+  });
+});
+$('rms-custom')?.addEventListener('change', async (e) => {
+  const v = Number(e.target.value);
+  await invoke('update_audio_settings', { targetRmsDbfs: v, loudnessPreset: 'custom' });
+  showToast(`自定义响度已设为 ${v} dBFS`);
+});
+$('peak-custom')?.addEventListener('change', async (e) => {
+  const v = Number(e.target.value);
+  const cur = state.snap ? state.snap.target_rms_dbfs : -24;
+  await invoke('update_audio_settings', { targetRmsDbfs: cur, peakCeilingDbfs: v, loudnessPreset: 'custom' });
+  showToast(`自定义峰值封顶已设为 ${v} dBFS`);
+});
+const AI_DEV_LABELS = { gpu: '独显', igpu: '核显', cpu: 'CPU' };
+document.querySelectorAll('#ai-device-presets .seg-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const dev = btn.dataset.dev;
+    await invoke('update_audio_settings', { aiDevice: dev });
+    showToast(`AI 推理设备已切至：${AI_DEV_LABELS[dev] || dev}`);
+  });
+});
+
+window.addEventListener('resize', () => {
+  if (state.inSettings && state.snap) {
+    const p = state.snap.packs[state.snap.pack_idx];
+    drawMeter(p?.rms_dbfs ?? null, p?.orig_rms_dbfs ?? null, Boolean(p?.adapted), state.snap.target_rms_dbfs);
+  } else {
+    drawWaveform();
+  }
+});
+
+// ============================================================ 初始化
+async function boot() {
+  await listen('state-changed', (ev) => renderSnapshot(ev.payload));
+  await listen('play-finished', () => flashPlayDone());
+  await listen('play-seeked', (ev) => {
+    const r = ev.payload?.ratio;
+    if (typeof r === 'number' && state.playTotalMs > 0) {
+      state.playStartedAt = performance.now() - r * state.playTotalMs;
+      state.playheadRatio = r;
+      updateProgressUI();
+    }
+  });
+  await listen('play-stopped', () => {
+    stopProgressLoop();
+    state.doneFlashUntil = 0;
+    clearTimeout(state.doneTimer);
+    updateProgressUI();
+    if (state.snap) renderStatusPill(state.snap);
+  });
+  await listen('record-tick', (ev) => {
+    const { elapsed_s, level, device } = ev.payload || {};
+    state.recElapsedS = elapsed_s || 0;
+    state.recLevel = level || 0;
+    state.recDevice = device || '';
+    if (state.recording) updateProgressUI();
+  });
+  await listen('record-started', (ev) => {
+    state.recording = true;
+    state.recElapsedS = 0;
+    state.recLevel = 0;
+    updateProgressUI();
+    showToast(`开始内录系统声音（${ev.payload?.device || '默认输出'}）`);
+  });
+  await listen('record-saved', (ev) => {
+    state.recording = false;
+    state.recLevel = 0;
+    updateProgressUI();
+    const { index, name, duration_s } = ev.payload || {};
+    if (name) {
+      openRenameModal(index, name, '内录完成，取个好记的名字', `已保存 ${Number(duration_s || 0).toFixed(2)}s，可直接重命名或保留默认名`);
+    }
+  });
+  await listen('dereverb-progress', (ev) => {
+    const p = ev.payload || {};
+    if (p.active) {
+      state.dereverbing = true;
+      state.dereverbPct = Number(p.pct || 0);
+      state.dereverbLabel = p.label || '正在 AI 去回响…';
+      updateProgressUI();
+    } else {
+      state.dereverbing = false;
+      state.dereverbPct = 0;
+      state.dereverbLabel = '';
+      updateProgressUI();
+      if (p.ok) {
+        showToast(p.msg || `已生成去回响版：${p.name}`);
+      } else if (p.error) {
+        showToast(`处理失败：${p.error}`, true);
+      }
+    }
+  });
+  const snap = await invoke('get_snapshot');
+  renderSnapshot(snap);
+}
+
+$('btn-add-model-source')?.addEventListener('click', async () => {
+  const inp = $('input-model-source');
+  const url = inp.value.trim();
+  if (!url) { showToast('先填备源地址', true); return; }
+  try { await invoke('add_model_source', { url }); inp.value = ''; showToast('备源已添加'); }
+  catch (e) { showToast(String(e), true); }
+});
+$('input-model-source')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-add-model-source')?.click(); });
+$('btn-reset-model-source')?.addEventListener('click', async () => {
+  try { await invoke('reset_model_sources'); showToast('下载源已重置为官方源'); }
+  catch (e) { showToast(String(e), true); }
+});
+$('btn-import-zip')?.addEventListener('click', async () => {
+  try {
+    const preview = await invoke('preview_zip_import');
+    if (!preview) return;
+    if (!preview.items?.length) { showToast('ZIP 里没有可导入的音频'); return; }
+    openZipModal(preview);
+  } catch (e) { showToast(String(e), true); }
+});
+$('zip-select-all')?.addEventListener('change', (e) => {
+  document.querySelectorAll('.zip-check').forEach((c) => { if (!c.disabled) c.checked = e.target.checked; });
+  syncZipCount();
+});
+$('btn-zip-cancel')?.addEventListener('click', () => { if (!state.zipImporting) closeZipModal(); });
+$('btn-zip-import')?.addEventListener('click', async () => {
+  const preview = state.zipPreview;
+  if (!preview || state.zipImporting) return;
+  const picked = [];
+  document.querySelectorAll('.zip-check').forEach((c) => {
+    if (!c.checked || c.disabled) return;
+    const i = Number(c.dataset.idx); const it = preview.items[i];
+    const nameInput = document.querySelector(`.zip-name-input[data-idx="${i}"]`);
+    picked.push({ entry: it.entry, import_name: (nameInput?.value || '').trim() || it.suggested_name || '' });
+  });
+  if (!picked.length) { showToast('至少勾选一个文件', true); return; }
+  state.zipImporting = true; syncZipCount();
+  try {
+    const results = await invoke('import_zip_batch', { zipPath: preview.zip_path, items: picked });
+    let okCount = 0;
+    for (const r of results || []) {
+      const idx = preview.items.findIndex((it) => it.entry === r.entry);
+      const el = idx >= 0 ? $(`zip-result-${idx}`) : null;
+      if (el) {
+        el.textContent = r.ok ? '✓ 已导入' : '失败';
+        el.style.cssText = r.ok ? 'color:#2f9e44;font-weight:600' : 'color:#e5484d;font-weight:600';
+        el.title = r.message || '';
+      }
+      if (r.ok) okCount += 1;
+    }
+    showToast(`导入完成：成功 ${okCount} / 共 ${picked.length} 个`);
+  } catch (e) {
+    showToast(`导入失败：${e}`, true);
+  } finally {
+    state.zipImporting = false;
+    if (state.zipPreview) {
+      const items = state.zipPreview.items;
+      document.querySelectorAll('.zip-check').forEach((c) => { c.disabled = !items[Number(c.dataset.idx)]?.supported; });
+      document.querySelectorAll('.zip-name-input').forEach((el) => { el.disabled = !items[Number(el.dataset.idx)]?.supported; });
+      syncZipCount();
+    }
+  }
+});
+
+boot();

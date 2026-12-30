@@ -1,0 +1,33 @@
+{
+  "adapt_dir": "adapted",
+  "adapt_highpass_hz": 120.0,
+  "adapt_lowpass_hz": 7800.0,
+  "adapt_transition_hz": 800.0,
+  "ai_device": "gpu",
+  "auto_enter_pack_mode": true,
+  "auto_fix_cable_format": false,
+  "auto_return_real_mic": false,
+  "cable_bits": 16,
+  "cable_rate": 48000,
+  "hotkeys": {
+    "next_pack": "alt+]",
+    "play": "f8",
+    "prev_pack": "alt+[",
+    "preview": "alt+.",
+    "quit": "f10",
+    "record": "alt+,",
+    "select_count": 9,
+    "select_template": "alt+{n}",
+    "toggle_mode": "f9"
+  },
+  "min_pack_seconds": 1.5,
+  "monitor_during_play": true,
+  "packs_dir": "packs",
+  "peak_ceiling_dbfs": -1.5,
+  "play_done_beep": true,
+  "play_done_toast": true,
+  "post_roll_ms": 150.0,
+  "pre_roll_ms": 50.0,
+  "target_rms_dbfs": -14.0,
+  "wechat_adapt": false
+}

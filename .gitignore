@@ -1,0 +1,40 @@
+# --- 本地语音包 / 处理产出，一律不上传 ---
+packs/
+adapted/
+outputs/
+*.wav
+*.mp3
+*.m4a
+
+# --- 模型权重（体积大，运行时按需下载）---
+models/
+*.onnx
+
+# --- 本地运行态 / 日志 / 报告 ---
+logs/
+state.json
+cable_format_backup.json
+*_report.json
+
+# --- Python 缓存 ---
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# --- 前端依赖与构建产物 ---
+tauri-app/node_modules/
+tauri-app/dist/
+tauri-app/src-tauri/target/
+tauri-app/src-tauri/gen/
+
+# --- 二进制安装包 ---
+*.exe
+*.dll
+*.apk
+*.zip
+
+# --- 编辑器快照 ---
+.alma-snapshots/
+
+# 本地配置（运行时会回写）
+config.json
