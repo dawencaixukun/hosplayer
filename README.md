@@ -21,6 +21,8 @@ npm run tauri dev      # 开发运行
 npm run tauri build    # 打包 exe
 ```
 
+> 打包必须走 `npm run tauri build`（或 `cargo build --release --features tauri/custom-protocol`）。直接 `cargo build --release` 少了 custom-protocol 特性，出来的是开发模式窗口，会去连 `localhost:1420` 报拒绝连接。
+
 前置：Windows 10/11 x64 + 已装 VB-Cable 虚拟声卡（有 `CABLE Input` / `CABLE Output` 两个端点）+ Rust 工具链 + Node 20+。
 
 首次运行若没有 `config.json`，复制一份 `config.example.json` 改名即可。
