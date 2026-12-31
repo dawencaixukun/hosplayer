@@ -43,6 +43,13 @@ const state = {
   scrubOriginRatio: null,
   scrubSettling: false,
   scrubKeyTimer: null,
+  creatingFolder: false,
+  newFolderName: '',
+  newFolderError: '',
+  newDirPinned: '',
+  newDirPinnedBase: '',
+  newDirFlash: false,
+  newDirFlashTimer: null,
   presetPending: null,
   loudnessError: '',
   loudnessDebounce: null,
@@ -472,11 +479,22 @@ function renderSnapshot(snap) {
   renderDirCrumbs(curDir);
   $('pack-count').textContent = packsInDir.length;
   const listEl = $('pack-list');
+  // 新建成功的文件夹：钉在文件夹区第一行并闪一下；切到别处/刷新后恢复自然顺序
+  if (state.newDirPinned && state.newDirPinnedBase !== curDir) {
+    state.newDirPinned = '';
+    state.newDirFlash = false;
+  }
+  const dirsView = dirs.slice();
+  if (state.newDirPinned) {
+    const pi = dirsView.findIndex((d) => d.path === state.newDirPinned);
+    if (pi > 0) dirsView.unshift(dirsView.splice(pi, 1)[0]);
+  }
   // 读不了的子目录（后端只给相对路径，文案这里统一拼一次）
   const listErrs = snap.dir_errors || [];
   const listSig = [
     curDir,
-    dirs.map((d) => `${d.path}:${d.count}`).join(','),
+    dirsView.map((d) => `${d.path}:${d.count}`).join(','),
+    `P:${state.newDirPinned}${state.newDirFlash ? '*' : ''}`,
     packsInDir.map((p) => `${p.index}:${p.name}:${p.duration_s}:${p.adapted ? 1 : 0}:${p.short ? 1 : 0}`).join('|'),
     listErrs.length ? `E:${listErrs.join('|')}` : '',
   ].join('#');
@@ -510,9 +528,9 @@ function renderSnapshot(snap) {
       errBox.appendChild(retry);
       listEl.appendChild(errBox);
     }
-    dirs.forEach((d) => {
+    dirsView.forEach((d) => {
       const row = document.createElement('div');
-      row.className = 'pack-folder';
+      row.className = 'pack-folder' + (state.newDirFlash && d.path === state.newDirPinned ? ' flash' : '');
       row.setAttribute('role', 'option');
       row.dataset.dir = d.path;
       row.innerHTML = '<span class="pack-folder-icon">📁</span><span class="pack-folder-name"></span><span class="pack-folder-count"></span>';
@@ -561,6 +579,8 @@ function renderSnapshot(snap) {
     }
     // 进入/换目录：滚动回顶部（0ms，不做转场）
     listEl.scrollTop = 0;
+    // 列表重建后把「新建文件夹」输入行重新挂到最上面（保留已输入内容）
+    if (state.creatingFolder) attachNewFolderEditor(false);
   }
   listEl.querySelectorAll('.pack-item').forEach((el) => {
     const active = Number(el.dataset.idx) === snap.pack_idx;
@@ -1467,6 +1487,122 @@ progressStrip.addEventListener('keydown', (e) => {
   clearTimeout(state.scrubKeyTimer);
   state.scrubKeyTimer = setTimeout(() => { commitScrub(); }, 450);
 });
+// ── 新建文件夹：列表文件夹区最上方就地输入（Enter 确认 / Esc 或点别处取消）──
+function setNewFolderError(msg) {
+  state.newFolderError = msg || '';
+  const el = $('new-folder-error');
+  if (el) el.textContent = state.newFolderError;
+}
+function attachNewFolderEditor(focus) {
+  const listEl = $('pack-list');
+  if (!listEl) return;
+  const existing = $('new-folder-row');
+  if (existing) {
+    if (focus) {
+      const inp0 = $('new-folder-input');
+      if (inp0) { inp0.focus(); inp0.select(); }
+    }
+    return;
+  }
+  const wrap = document.createElement('div');
+  wrap.id = 'new-folder-row';
+  wrap.className = 'new-folder-row';
+  wrap.innerHTML = `
+    <div class="pack-folder pack-folder-editing">
+      <span class="pack-folder-icon">📁</span>
+      <input id="new-folder-input" class="new-folder-input" type="text" maxlength="60" spellcheck="false" aria-label="新文件夹名称" />
+    </div>
+    <div id="new-folder-error" class="new-folder-error" role="alert"></div>`;
+  listEl.insertBefore(wrap, listEl.firstChild);
+  const inp = wrap.querySelector('#new-folder-input');
+  inp.value = state.newFolderName;
+  inp.addEventListener('input', () => {
+    state.newFolderName = inp.value;
+    if (state.newFolderError) setNewFolderError('');
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitNewFolder();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeNewFolderEditor();
+    }
+  });
+  setNewFolderError(state.newFolderError);
+  if (focus) {
+    inp.focus();
+    inp.select();
+  }
+}
+function openNewFolderEditor() {
+  if (state.recording) return;
+  state.creatingFolder = true;
+  state.newFolderName = '新建文件夹';
+  state.newFolderError = '';
+  const listEl = $('pack-list');
+  if (listEl) listEl.scrollTop = 0;
+  attachNewFolderEditor(true);
+}
+function closeNewFolderEditor() {
+  state.creatingFolder = false;
+  state.newFolderName = '';
+  state.newFolderError = '';
+  const row = $('new-folder-row');
+  if (row) row.remove();
+}
+const NEW_FOLDER_ERR_MSG = {
+  name_empty: '名字不能为空',
+  name_bad_chars: '名字不能有这些字符',
+  name_exists: '这里已经有同名的了',
+};
+async function submitNewFolder() {
+  const raw = (state.newFolderName || '').trim();
+  // 前端先判一遍：错误留在行内红字，输入内容保留
+  if (!raw) { setNewFolderError('名字不能为空'); return; }
+  if (raw === '.' || raw === '..' || /[\\/:*?"<>|]/.test(raw)) {
+    setNewFolderError('名字不能有这些字符');
+    return;
+  }
+  const curDir = state.snap?.cur_dir || '';
+  try {
+    const created = await invoke('create_dir', { name: raw });
+    closeNewFolderEditor();
+    // 建成：钉到文件夹区第一行并闪一下，不自动进去
+    state.newDirPinned = curDir ? `${curDir}/${created}` : created;
+    state.newDirPinnedBase = curDir;
+    state.newDirFlash = true;
+    state.packListSig = '';
+    if (state.snap) renderSnapshot(state.snap);
+    clearTimeout(state.newDirFlashTimer);
+    state.newDirFlashTimer = setTimeout(() => {
+      state.newDirFlash = false;
+      state.packListSig = '';
+      if (state.snap) renderSnapshot(state.snap);
+    }, 1250);
+  } catch (err) {
+    const code = String(err);
+    setNewFolderError(NEW_FOLDER_ERR_MSG[code] || code);
+    const inp = $('new-folder-input');
+    if (inp) { inp.focus(); inp.select(); }
+  }
+}
+$('btn-new-folder')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (state.creatingFolder) {
+    const inp = $('new-folder-input');
+    if (inp) inp.focus();
+    return;
+  }
+  openNewFolderEditor();
+});
+document.addEventListener('click', (e) => {
+  if (!state.creatingFolder) return;
+  if (e.target.closest('#new-folder-row') || e.target.closest('#btn-new-folder')) return;
+  closeNewFolderEditor();
+});
+
 $('btn-refresh').addEventListener('click', async () => {
   await invoke('refresh_packs');
   showToast('已刷新语音包列表');

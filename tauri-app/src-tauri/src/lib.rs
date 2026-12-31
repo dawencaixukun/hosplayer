@@ -1486,6 +1486,41 @@ fn refresh_packs(state: tauri::State<'_, Arc<SharedApp>>) -> SnapshotDto {
     state.snapshot()
 }
 
+/// 在当前本地目录下新建子文件夹（仅建文件夹，不进入）。
+/// 错误码：name_empty / name_bad_chars / name_exists / 写磁盘失败：<原因>。
+#[tauri::command]
+fn create_dir(state: tauri::State<'_, Arc<SharedApp>>, name: String) -> Result<String, String> {
+    let raw = name.trim().to_string();
+    if raw.is_empty() {
+        return Err("name_empty".into());
+    }
+    if raw == "." || raw == ".." || raw.chars().any(|c| "\\/:*?\"<>|".contains(c)) {
+        return Err("name_bad_chars".into());
+    }
+    let (base_dir, cur) = {
+        let g = state.inner.lock();
+        (state.packs_dir(&g.cfg, &g.data_root), g.cur_dir.clone())
+    };
+    let parent = if cur.is_empty() { base_dir } else { base_dir.join(&cur) };
+    if !parent.is_dir() {
+        return Err("当前目录不存在".into());
+    }
+    let target = parent.join(&raw);
+    // 同目录已有同名文件夹或同名语音包（<名>.wav）都算重名
+    if target.exists() || parent.join(format!("{raw}.wav")).exists() {
+        return Err("name_exists".into());
+    }
+    std::fs::create_dir(&target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "name_exists".to_string()
+        } else {
+            format!("写磁盘失败：{e}")
+        }
+    })?;
+    state.emit_state();
+    Ok(raw)
+}
+
 #[tauri::command]
 fn get_waveform(state: tauri::State<'_, Arc<SharedApp>>, index: usize) -> Result<WaveformDto, String> {
     let (src, name, dur) = {
@@ -2216,6 +2251,7 @@ pub fn run() {
             stop_preview,
             preview_slice,
             refresh_packs,
+            create_dir,
             get_waveform,
             import_packs,
             save_trim,
