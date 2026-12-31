@@ -44,10 +44,11 @@ const state = {
   scrubSettling: false,
   scrubKeyTimer: null,
   creatingFolder: false,
+  creatingFolderBase: '',
   newFolderName: '',
   newFolderError: '',
-  newDirPinned: '',
-  newDirPinnedBase: '',
+  newDirFlashPath: '',
+  newDirFlashBase: '',
   newDirFlash: false,
   newDirFlashTimer: null,
   presetPending: null,
@@ -479,22 +480,21 @@ function renderSnapshot(snap) {
   renderDirCrumbs(curDir);
   $('pack-count').textContent = packsInDir.length;
   const listEl = $('pack-list');
-  // 新建成功的文件夹：钉在文件夹区第一行并闪一下；切到别处/刷新后恢复自然顺序
-  if (state.newDirPinned && state.newDirPinnedBase !== curDir) {
-    state.newDirPinned = '';
-    state.newDirFlash = false;
+  // 编辑期间当前目录被外部删掉/回退：取消编辑（dir-fallback 事件已 toast）
+  if (state.creatingFolder && state.creatingFolderBase !== curDir) {
+    closeNewFolderEditor(false);
   }
-  const dirsView = dirs.slice();
-  if (state.newDirPinned) {
-    const pi = dirsView.findIndex((d) => d.path === state.newDirPinned);
-    if (pi > 0) dirsView.unshift(dirsView.splice(pi, 1)[0]);
+  // 新建成功的文件夹：按自然序落位、只闪 600ms；切到别处后不再高亮
+  if (state.newDirFlashPath && state.newDirFlashBase !== curDir) {
+    state.newDirFlashPath = '';
+    state.newDirFlash = false;
   }
   // 读不了的子目录（后端只给相对路径，文案这里统一拼一次）
   const listErrs = snap.dir_errors || [];
   const listSig = [
     curDir,
-    dirsView.map((d) => `${d.path}:${d.count}`).join(','),
-    `P:${state.newDirPinned}${state.newDirFlash ? '*' : ''}`,
+    dirs.map((d) => `${d.path}:${d.count}`).join(','),
+    `F:${state.newDirFlashPath}${state.newDirFlash ? '*' : ''}`,
     packsInDir.map((p) => `${p.index}:${p.name}:${p.duration_s}:${p.adapted ? 1 : 0}:${p.short ? 1 : 0}`).join('|'),
     listErrs.length ? `E:${listErrs.join('|')}` : '',
   ].join('#');
@@ -528,9 +528,9 @@ function renderSnapshot(snap) {
       errBox.appendChild(retry);
       listEl.appendChild(errBox);
     }
-    dirsView.forEach((d) => {
+    dirs.forEach((d) => {
       const row = document.createElement('div');
-      row.className = 'pack-folder' + (state.newDirFlash && d.path === state.newDirPinned ? ' flash' : '');
+      row.className = 'pack-folder' + (state.newDirFlash && d.path === state.newDirFlashPath ? ' flash' : '');
       row.setAttribute('role', 'option');
       row.dataset.dir = d.path;
       row.innerHTML = '<span class="pack-folder-icon">📁</span><span class="pack-folder-name"></span><span class="pack-folder-count"></span>';
@@ -581,6 +581,11 @@ function renderSnapshot(snap) {
     listEl.scrollTop = 0;
     // 列表重建后把「新建文件夹」输入行重新挂到最上面（保留已输入内容）
     if (state.creatingFolder) attachNewFolderEditor(false);
+    // 新建成功的那一行闪完前保证在可视区（列表长时要滚过去）
+    if (state.newDirFlash && state.newDirFlashPath) {
+      const flashRow = [...listEl.querySelectorAll('.pack-folder')].find((el) => el.dataset.dir === state.newDirFlashPath);
+      if (flashRow) flashRow.scrollIntoView({ block: 'nearest' });
+    }
   }
   listEl.querySelectorAll('.pack-item').forEach((el) => {
     const active = Number(el.dataset.idx) === snap.pack_idx;
@@ -1492,6 +1497,9 @@ function setNewFolderError(msg) {
   state.newFolderError = msg || '';
   const el = $('new-folder-error');
   if (el) el.textContent = state.newFolderError;
+  // 有错时输入框边框变红；清错时恢复
+  const inp = $('new-folder-input');
+  if (inp) inp.classList.toggle('invalid', Boolean(state.newFolderError));
 }
 function attachNewFolderEditor(focus) {
   const listEl = $('pack-list');
@@ -1510,7 +1518,7 @@ function attachNewFolderEditor(focus) {
   wrap.innerHTML = `
     <div class="pack-folder pack-folder-editing">
       <span class="pack-folder-icon">📁</span>
-      <input id="new-folder-input" class="new-folder-input" type="text" maxlength="60" spellcheck="false" aria-label="新文件夹名称" />
+      <input id="new-folder-input" class="new-folder-input" type="text" spellcheck="false" aria-label="新文件夹名称" />
     </div>
     <div id="new-folder-error" class="new-folder-error" role="alert"></div>`;
   listEl.insertBefore(wrap, listEl.firstChild);
@@ -1527,7 +1535,7 @@ function attachNewFolderEditor(focus) {
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      closeNewFolderEditor();
+      closeNewFolderEditor(true); // Esc 取消：焦点回「新建文件夹」按钮
     }
   });
   setNewFolderError(state.newFolderError);
@@ -1539,39 +1547,43 @@ function attachNewFolderEditor(focus) {
 function openNewFolderEditor() {
   if (state.recording) return;
   state.creatingFolder = true;
+  state.creatingFolderBase = state.snap?.cur_dir || '';
   state.newFolderName = '新建文件夹';
   state.newFolderError = '';
   const listEl = $('pack-list');
   if (listEl) listEl.scrollTop = 0;
   attachNewFolderEditor(true);
 }
-function closeNewFolderEditor() {
+function closeNewFolderEditor(refocus) {
   state.creatingFolder = false;
+  state.creatingFolderBase = '';
   state.newFolderName = '';
   state.newFolderError = '';
   const row = $('new-folder-row');
   if (row) row.remove();
+  if (refocus) $('btn-new-folder')?.focus();
 }
 const NEW_FOLDER_ERR_MSG = {
   name_empty: '名字不能为空',
   name_bad_chars: '名字不能有这些字符',
+  name_dot: '名字不能以 . 开头',
+  name_too_long: '名字太长了',
   name_exists: '这里已经有同名的了',
 };
 async function submitNewFolder() {
   const raw = (state.newFolderName || '').trim();
-  // 前端先判一遍：错误留在行内红字，输入内容保留
+  // 前端先按规格顺序判一遍：错误红字留在行下、输入内容保留、焦点留在框里
   if (!raw) { setNewFolderError('名字不能为空'); return; }
-  if (raw === '.' || raw === '..' || /[\\/:*?"<>|]/.test(raw)) {
-    setNewFolderError('名字不能有这些字符');
-    return;
-  }
+  if (/[\\/:*?"<>|]/.test(raw)) { setNewFolderError('名字不能有这些字符'); return; }
+  if (raw.startsWith('.')) { setNewFolderError('名字不能以 . 开头'); return; }
+  if ([...raw].length > 60) { setNewFolderError('名字太长了'); return; }
   const curDir = state.snap?.cur_dir || '';
   try {
     const created = await invoke('create_dir', { name: raw });
-    closeNewFolderEditor();
-    // 建成：钉到文件夹区第一行并闪一下，不自动进去
-    state.newDirPinned = curDir ? `${curDir}/${created}` : created;
-    state.newDirPinnedBase = curDir;
+    closeNewFolderEditor(false);
+    // 建成：按自然序落进列表，行闪 600ms 并滚到可见（不置顶、不自动进去、不改选中包）
+    state.newDirFlashPath = curDir ? `${curDir}/${created}` : created;
+    state.newDirFlashBase = curDir;
     state.newDirFlash = true;
     state.packListSig = '';
     if (state.snap) renderSnapshot(state.snap);
@@ -1580,12 +1592,12 @@ async function submitNewFolder() {
       state.newDirFlash = false;
       state.packListSig = '';
       if (state.snap) renderSnapshot(state.snap);
-    }, 1250);
+    }, 600);
   } catch (err) {
     const code = String(err);
     setNewFolderError(NEW_FOLDER_ERR_MSG[code] || code);
     const inp = $('new-folder-input');
-    if (inp) { inp.focus(); inp.select(); }
+    if (inp) inp.focus();
   }
 }
 $('btn-new-folder')?.addEventListener('click', (e) => {
@@ -1600,7 +1612,7 @@ $('btn-new-folder')?.addEventListener('click', (e) => {
 document.addEventListener('click', (e) => {
   if (!state.creatingFolder) return;
   if (e.target.closest('#new-folder-row') || e.target.closest('#btn-new-folder')) return;
-  closeNewFolderEditor();
+  closeNewFolderEditor(false);
 });
 
 $('btn-refresh').addEventListener('click', async () => {

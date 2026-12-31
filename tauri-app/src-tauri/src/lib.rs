@@ -1487,15 +1487,22 @@ fn refresh_packs(state: tauri::State<'_, Arc<SharedApp>>) -> SnapshotDto {
 }
 
 /// 在当前本地目录下新建子文件夹（仅建文件夹，不进入）。
-/// 错误码：name_empty / name_bad_chars / name_exists / 写磁盘失败：<原因>。
+/// 错误码：name_empty / name_bad_chars / name_dot / name_too_long / name_exists / 写磁盘失败：<原因>。
 #[tauri::command]
 fn create_dir(state: tauri::State<'_, Arc<SharedApp>>, name: String) -> Result<String, String> {
     let raw = name.trim().to_string();
     if raw.is_empty() {
         return Err("name_empty".into());
     }
-    if raw == "." || raw == ".." || raw.chars().any(|c| "\\/:*?\"<>|".contains(c)) {
+    if raw.chars().any(|c| "\\/:*?\"<>|".contains(c)) {
         return Err("name_bad_chars".into());
+    }
+    // 以 . 开头：遍历会跳过这类名字，建了也看不见，直接不让建
+    if raw.starts_with('.') {
+        return Err("name_dot".into());
+    }
+    if raw.chars().count() > 60 {
+        return Err("name_too_long".into());
     }
     let (base_dir, cur) = {
         let g = state.inner.lock();
