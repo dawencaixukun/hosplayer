@@ -1486,10 +1486,8 @@ fn refresh_packs(state: tauri::State<'_, Arc<SharedApp>>) -> SnapshotDto {
     state.snapshot()
 }
 
-/// 在当前本地目录下新建子文件夹（仅建文件夹，不进入）。
-/// 错误码：name_empty / name_bad_chars / name_dot / name_too_long / name_exists / 写磁盘失败：<原因>。
-#[tauri::command]
-fn create_dir(state: tauri::State<'_, Arc<SharedApp>>, name: String) -> Result<String, String> {
+/// 文件夹名校验（新建/重命名共用）：trim 后返回合法名；错误码 name_empty/bad_chars/dot/too_long。
+fn validate_dir_name(name: &str) -> Result<String, String> {
     let raw = name.trim().to_string();
     if raw.is_empty() {
         return Err("name_empty".into());
@@ -1504,6 +1502,14 @@ fn create_dir(state: tauri::State<'_, Arc<SharedApp>>, name: String) -> Result<S
     if raw.chars().count() > 60 {
         return Err("name_too_long".into());
     }
+    Ok(raw)
+}
+
+/// 在当前本地目录下新建子文件夹（仅建文件夹，不进入）。
+/// 错误码：name_empty / name_bad_chars / name_dot / name_too_long / name_exists / 写磁盘失败：<原因>。
+#[tauri::command]
+fn create_dir(state: tauri::State<'_, Arc<SharedApp>>, name: String) -> Result<String, String> {
+    let raw = validate_dir_name(&name)?;
     let (base_dir, cur) = {
         let g = state.inner.lock();
         (state.packs_dir(&g.cfg, &g.data_root), g.cur_dir.clone())
@@ -1526,6 +1532,141 @@ fn create_dir(state: tauri::State<'_, Arc<SharedApp>>, name: String) -> Result<S
     })?;
     state.emit_state();
     Ok(raw)
+}
+
+/// 重命名文件夹（rel_path 为相对 packs 根的路径）。校验同新建；同名（同目录已有文件夹或同名 .wav）拒绝。
+/// 当前目录在被改名目录内时跟着改前缀；改名后重载列表并保住当前选中包。
+#[tauri::command]
+fn rename_dir(state: tauri::State<'_, Arc<SharedApp>>, rel_path: String, new_name: String) -> Result<String, String> {
+    let clean = clean_rel_dir(&rel_path)?;
+    if clean.is_empty() {
+        return Err("不能重命名根目录".into());
+    }
+    let new_clean = validate_dir_name(&new_name)?;
+    let (old_name, parent_rel) = match clean.rsplit_once('/') {
+        Some((p, n)) => (n.to_string(), p.to_string()),
+        None => (clean.clone(), String::new()),
+    };
+    if new_clean == old_name {
+        return Ok(new_clean);
+    }
+    let (packs_root, adir, cur_pack_name) = {
+        let g = state.inner.lock();
+        (
+            state.packs_dir(&g.cfg, &g.data_root),
+            state.adapt_dir(&g.cfg, &g.data_root),
+            g.packs.get(g.pack_idx).map(|p| p.name.clone()),
+        )
+    };
+    let parent = if parent_rel.is_empty() { packs_root.clone() } else { packs_root.join(&parent_rel) };
+    let old_path = parent.join(&old_name);
+    if !old_path.is_dir() {
+        return Err("该文件夹不存在（可能已被删除）".into());
+    }
+    let new_path = parent.join(&new_clean);
+    if new_path.exists() || parent.join(format!("{new_clean}.wav")).exists() {
+        return Err("name_exists".into());
+    }
+    std::fs::rename(&old_path, &new_path).map_err(|e| format!("重命名失败：{e}"))?;
+    // 旧名在各档位缓存里按旧相对目录镜像存放，清掉避免残留
+    packs::purge_adapted(&adir, &parent_rel, &old_name);
+    // 当前目录若在被改名目录内（或就是它），前缀跟着换
+    {
+        let mut g = state.inner.lock();
+        if g.cur_dir == clean || g.cur_dir.starts_with(&format!("{clean}/")) {
+            g.cur_dir = format!("{}{}", parent_rel_with_slash(&parent_rel, &new_clean), &g.cur_dir[clean.len()..]);
+        }
+    }
+    state.reload_packs(cur_pack_name);
+    Ok(new_clean)
+}
+
+fn parent_rel_with_slash(parent_rel: &str, name: &str) -> String {
+    if parent_rel.is_empty() { name.to_string() } else { format!("{parent_rel}/{name}") }
+}
+
+/// 把目录移入 Windows 回收站（优先）；PowerShell 不可用/失败时移到 packs 根下的 .trash 留档。
+fn move_to_trash(path: &std::path::Path, packs_root: &std::path::Path) -> Result<(), String> {
+    let ps_path = path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{ps_path}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+    );
+    let st = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status();
+    if matches!(st, Ok(s) if s.success()) && !path.exists() {
+        return Ok(());
+    }
+    let trash = packs_root.join(".trash");
+    std::fs::create_dir_all(&trash).map_err(|e| format!("移入回收站失败：{e}"))?;
+    let stem = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "folder".into());
+    let ts = chrono::Local::now().format("%Y%m%d%H%M%S");
+    let dst = trash.join(format!("{stem}-{ts}"));
+    std::fs::rename(path, &dst).or_else(|_| {
+        std::fs::create_dir_all(&dst)?;
+        // 跨卷等 rename 不行时递归拷贝再删原目录
+        fn copy_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+            for e in std::fs::read_dir(src)? {
+                let e = e?;
+                let p = e.path();
+                let d = dst.join(e.file_name());
+                if p.is_dir() { std::fs::create_dir_all(&d)?; copy_all(&p, &d)?; } else { std::fs::copy(&p, &d)?; }
+            }
+            Ok(())
+        }
+        copy_all(path, &dst)?;
+        std::fs::remove_dir_all(path)
+    }).map_err(|e| format!("删除失败：{e}"))?;
+    Ok(())
+}
+
+/// 删除文件夹（rel_path 相对 packs 根，非空目录连子目录一起）。优先移入回收站。
+/// 当前目录在被删目录内时退回被删目录的父级；正在播的包在被删目录内时停播。
+#[tauri::command]
+fn delete_dir(state: tauri::State<'_, Arc<SharedApp>>, rel_path: String) -> Result<(), String> {
+    let clean = clean_rel_dir(&rel_path)?;
+    if clean.is_empty() {
+        return Err("不能删除根目录".into());
+    }
+    let (packs_root, adir, victims) = {
+        let g = state.inner.lock();
+        let root = state.packs_dir(&g.cfg, &g.data_root);
+        // 安全：目标必须在 packs 根之内
+        let target = root.join(&clean);
+        if !target.is_dir() {
+            return Err("该文件夹不存在（可能已被删除）".into());
+        }
+        let v: Vec<(String, String)> = g
+            .packs
+            .iter()
+            .filter(|p| p.rel_dir == clean || p.rel_dir.starts_with(&format!("{clean}/")))
+            .map(|p| (p.rel_dir.clone(), p.name.clone()))
+            .collect();
+        (root, state.adapt_dir(&g.cfg, &g.data_root), v)
+    };
+    let target = packs_root.join(&clean);
+    move_to_trash(&target, &packs_root)?;
+    for (rel_dir, stem) in &victims {
+        packs::purge_adapted(&adir, rel_dir, stem);
+    }
+    state.stop_preview();
+    {
+        let mut g = state.inner.lock();
+        let victim_names: Vec<&String> = victims.iter().map(|(_, n)| n).collect();
+        if let Some(cur) = g.packs.get(g.pack_idx) {
+            if victim_names.iter().any(|n| *n == &cur.name) {
+                if let Some(e) = g.engine.as_ref() { e.stop(); }
+                g.playing_pack = None;
+                g.playing_dur_s = None;
+                g.play_gen = g.play_gen.wrapping_add(1);
+            }
+        }
+        if g.cur_dir == clean || g.cur_dir.starts_with(&format!("{clean}/")) {
+            g.cur_dir = clean.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+        }
+    }
+    state.reload_packs(None);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2259,6 +2400,8 @@ pub fn run() {
             preview_slice,
             refresh_packs,
             create_dir,
+            rename_dir,
+            delete_dir,
             get_waveform,
             import_packs,
             save_trim,

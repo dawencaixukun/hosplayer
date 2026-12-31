@@ -1469,6 +1469,22 @@ mod dir_tests {
     }
 
     #[test]
+    fn rename_dir_on_disk_keeps_natural_order_and_counts() {
+        let root = tmp_dir("rename");
+        fs::create_dir_all(root.join("b目录")).unwrap();
+        fs::create_dir_all(root.join("a目录")).unwrap();
+        write_wav(&root.join("a目录/歌.wav"), 400);
+        // 模拟 rename_dir 的磁盘操作：b目录 -> c目录
+        fs::rename(root.join("b目录"), root.join("c目录")).unwrap();
+        let dirs = list_dirs(&root, "");
+        let names: Vec<&str> = dirs.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(names, vec!["a目录", "c目录"]); // 自然序，不靠置顶
+        assert_eq!(dirs[0].count, 1);
+        assert_eq!(dirs[1].count, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn zip_rel_dir_rules() {
         assert_eq!(zip_rel_dir("a.mp3").unwrap(), "");
         assert_eq!(zip_rel_dir("抖音/搞笑/x.mp3").unwrap(), "抖音/搞笑");

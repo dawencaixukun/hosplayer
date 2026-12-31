@@ -487,6 +487,79 @@ input {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.pack-folder-actions {
+  flex-shrink: 0;
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+.pack-folder:hover .pack-folder-actions {
+  display: inline-flex;
+}
+.folder-act-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 90ms ease, color 90ms ease;
+}
+.folder-act-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.folder-act-btn.danger:hover {
+  background: rgba(220, 38, 38, 0.1);
+  color: #dc2626;
+}
+.folder-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 7px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  background: #fff;
+  outline: none;
+}
+.folder-rename-input:focus {
+  border: 1.5px solid var(--green);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.16);
+}
+.folder-rename-input.invalid,
+.folder-rename-input.invalid:focus {
+  border: 1.5px solid #dc2626;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.14);
+}
+.folder-rename-err {
+  padding: 2px 2px 2px 26px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #dc2626;
+  word-break: break-all;
+}
+.folder-rename-err:empty {
+  display: none;
+}
+.danger-btn {
+  background: #dc2626;
+  color: #fff;
+  border: 1px solid #b91c1c;
+  font-weight: 600;
+  transition: background 120ms ease;
+}
+.danger-btn:hover {
+  background: #b91c1c;
+}
 
 /* 新建文件夹：列表文件夹区最上方的就地输入行 */
 .new-folder-row {

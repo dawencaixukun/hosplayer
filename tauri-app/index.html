@@ -375,6 +375,18 @@
         </div>
       </div>
 
+      <!-- 文件夹删除/重命名等通用确认弹框（文案由 JS 填） -->
+      <div id="confirm-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+          <div class="modal-title" id="confirm-title">确认？</div>
+          <div class="modal-desc" id="confirm-desc"></div>
+          <div class="modal-actions">
+            <button id="btn-confirm-cancel" class="btn btn-ghost btn-sm" type="button">取消</button>
+            <button id="btn-confirm-ok" class="btn btn-danger btn-sm" type="button">确定</button>
+          </div>
+        </div>
+      </div>
+
       <!-- 自定义右键菜单（替代易误触的行内图标） -->
       <div id="ctx-menu" class="ctx-menu hidden" role="menu">
         <button type="button" class="ctx-item" data-act="play">播放 / 停止</button>

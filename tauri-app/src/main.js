@@ -533,9 +533,29 @@ function renderSnapshot(snap) {
       row.className = 'pack-folder' + (state.newDirFlash && d.path === state.newDirFlashPath ? ' flash' : '');
       row.setAttribute('role', 'option');
       row.dataset.dir = d.path;
-      row.innerHTML = '<span class="pack-folder-icon">📁</span><span class="pack-folder-name"></span><span class="pack-folder-count"></span>';
+      row.innerHTML = `
+        <span class="pack-folder-icon">📁</span>
+        <span class="pack-folder-name"></span>
+        <span class="pack-folder-count"></span>
+        <span class="pack-folder-actions">
+          <button class="folder-act-btn" data-act="rename" type="button" title="重命名文件夹" aria-label="重命名文件夹">
+            <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 3.6l3.2 3.2L8 15.2l-4.2 1.1 1.1-4.2z" /></svg>
+          </button>
+          <button class="folder-act-btn danger" data-act="delete" type="button" title="删除文件夹" aria-label="删除文件夹">
+            <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h12M8 5V3.6A1 1 0 0 1 9 2.6h2A1 1 0 0 1 12 3.6V5M6 5l.7 10.4A1.6 1.6 0 0 0 8.3 17h3.4a1.6 1.6 0 0 0 1.6-1.6L14 5" /></svg>
+          </button>
+        </span>`;
       row.querySelector('.pack-folder-name').textContent = d.name;
       row.querySelector('.pack-folder-count').textContent = `${d.count} 个`;
+      // 小按钮：别让进目录点击冒泡进来
+      row.querySelector('[data-act="rename"]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        beginRenameDir(row, d);
+      });
+      row.querySelector('[data-act="delete"]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        confirmDeleteDir(d);
+      });
       // 单击即进入；不改当前选中包
       row.addEventListener('click', () => invoke('set_dir', { dir: d.path }).catch((e) => showToast(String(e), true)));
       listEl.appendChild(row);
@@ -1003,6 +1023,11 @@ window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape' && state.deleteTargetIdx != null) {
     e.preventDefault();
     closeDeleteModal();
+    return;
+  }
+  if (e.key === 'Escape' && confirmAction != null) {
+    e.preventDefault();
+    closeConfirm();
     return;
   }
 
@@ -1492,6 +1517,136 @@ progressStrip.addEventListener('keydown', (e) => {
   clearTimeout(state.scrubKeyTimer);
   state.scrubKeyTimer = setTimeout(() => { commitScrub(); }, 450);
 });
+// ── 通用确认弹框（文件夹删除两段确认用）──
+let confirmAction = null;
+function openConfirm({ title, desc, okText, onOk }) {
+  $('confirm-title').textContent = title;
+  $('confirm-desc').textContent = desc;
+  const ok = $('btn-confirm-ok');
+  ok.textContent = okText || '确定';
+  ok.classList.add('danger-btn');
+  confirmAction = onOk;
+  $('confirm-modal').classList.remove('hidden');
+}
+function closeConfirm() {
+  confirmAction = null;
+  $('confirm-modal').classList.add('hidden');
+}
+$('btn-confirm-cancel')?.addEventListener('click', closeConfirm);
+$('btn-confirm-ok')?.addEventListener('click', async () => {
+  const fn = confirmAction;
+  closeConfirm();
+  if (fn) await fn();
+});
+
+// ── 文件夹行内重命名：就地换输入框（复用新建文件夹的校验文案）──
+let renamingDirPath = null;
+function dirNameError(code, raw) {
+  if (!raw) return '名字不能为空';
+  if (/[\\/:*?"<>|]/.test(raw)) return '名字不能有这些字符';
+  if (raw.startsWith('.')) return '名字不能以 . 开头';
+  if ([...raw].length > 60) return '名字太长了';
+  return NEW_FOLDER_ERR_MSG[code] || code;
+}
+function beginRenameDir(row, d) {
+  if (state.creatingFolder) closeNewFolderEditor(false);
+  // 先恢复上一个正在改名的行
+  document.querySelectorAll('.pack-folder .folder-rename-input').forEach((inp) => {
+    const r = inp.closest('.pack-folder');
+    if (r) r.querySelector('.folder-rename-wrap')?.remove();
+    const nameEl = r?.querySelector('.pack-folder-name');
+    const cntEl = r?.querySelector('.pack-folder-count');
+    if (nameEl) nameEl.style.display = '';
+    if (cntEl) cntEl.style.display = '';
+  });
+  renamingDirPath = d.path;
+  const nameEl = row.querySelector('.pack-folder-name');
+  const countEl = row.querySelector('.pack-folder-count');
+  if (nameEl) nameEl.style.display = 'none';
+  if (countEl) countEl.style.display = 'none';
+  const wrap = document.createElement('span');
+  wrap.className = 'folder-rename-wrap';
+  wrap.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column;gap:2px';
+  wrap.innerHTML = `
+    <input class="folder-rename-input" type="text" spellcheck="false" aria-label="新的文件夹名称" />
+    <span class="folder-rename-err" role="alert"></span>`;
+  const inp = wrap.querySelector('.folder-rename-input');
+  const errEl = wrap.querySelector('.folder-rename-err');
+  inp.value = d.name;
+  nameEl?.parentNode?.insertBefore(wrap, nameEl.nextSibling);
+  inp.focus();
+  inp.select();
+  inp.addEventListener('input', () => {
+    errEl.textContent = '';
+    inp.classList.remove('invalid');
+  });
+  const cancel = () => {
+    if (renamingDirPath !== d.path) return;
+    renamingDirPath = null;
+    wrap.remove();
+    if (nameEl) nameEl.style.display = '';
+    if (countEl) countEl.style.display = '';
+  };
+  inp.addEventListener('keydown', async (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+      return;
+    }
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const raw = inp.value.trim();
+    const localErr = dirNameError('', raw);
+    if (raw && raw !== d.name && localErr === '') {
+      // 本地先判通过才调后端
+    } else if (localErr) {
+      errEl.textContent = localErr;
+      inp.classList.add('invalid');
+      inp.focus();
+      return;
+    }
+    if (raw === d.name) { cancel(); return; }
+    try {
+      const created = await invoke('rename_dir', { relPath: d.path, newName: raw });
+      renamingDirPath = null;
+      showToast(`已重命名文件夹为「${created}」`);
+    } catch (err) {
+      errEl.textContent = dirNameError(String(err), raw);
+      inp.classList.add('invalid');
+      inp.focus();
+    }
+  });
+  inp.addEventListener('blur', () => setTimeout(cancel, 120));
+}
+
+// ── 删除文件夹：空目录一次确认，非空二次（回回收站）──
+async function deleteDirNow(d) {
+  try {
+    await invoke('delete_dir', { relPath: d.path });
+    showToast(`已删除文件夹「${d.name}」`);
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+function confirmDeleteDir(d) {
+  if (d.count > 0) {
+    openConfirm({
+      title: `删除文件夹「${d.name}」？`,
+      desc: `里面有 ${d.count} 个语音包，将连同子文件夹一起移入 Windows 回收站，可在回收站还原。确定删除吗？`,
+      okText: '移入回收站',
+      onOk: () => deleteDirNow(d),
+    });
+  } else {
+    openConfirm({
+      title: `删除文件夹「${d.name}」？`,
+      desc: '这是一个空文件夹，将移入 Windows 回收站。',
+      okText: '移入回收站',
+      onOk: () => deleteDirNow(d),
+    });
+  }
+}
+
 // ── 新建文件夹：列表文件夹区最上方就地输入（Enter 确认 / Esc 或点别处取消）──
 function setNewFolderError(msg) {
   state.newFolderError = msg || '';
