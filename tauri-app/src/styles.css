@@ -489,12 +489,15 @@ input {
 }
 .pack-folder-actions {
   flex-shrink: 0;
-  display: none;
+  display: inline-flex;
   align-items: center;
   gap: 2px;
+  opacity: 0;
+  transition: opacity 90ms ease;
 }
-.pack-folder:hover .pack-folder-actions {
-  display: inline-flex;
+.pack-folder:hover .pack-folder-actions,
+.pack-folder:focus-within .pack-folder-actions {
+  opacity: 1;
 }
 .folder-act-btn {
   width: 22px;
@@ -709,6 +712,7 @@ input {
   flex-shrink: 0;
 }
 @media (prefers-reduced-motion: reduce) {
+  .pack-folder-actions { transition: none; }
   .import-menu, .crumb-menu, .pack-folder.flash { animation: none; }
   .pack-folder, .crumb, .crumb-ellipsis-btn, .crumb-menu-item, .import-menu-item { transition: none; }
 }

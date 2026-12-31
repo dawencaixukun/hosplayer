@@ -1585,8 +1585,8 @@ fn parent_rel_with_slash(parent_rel: &str, name: &str) -> String {
     if parent_rel.is_empty() { name.to_string() } else { format!("{parent_rel}/{name}") }
 }
 
-/// 把目录移入 Windows 回收站（优先）；PowerShell 不可用/失败时移到 packs 根下的 .trash 留档。
-fn move_to_trash(path: &std::path::Path, packs_root: &std::path::Path) -> Result<(), String> {
+/// 把目录移入 Windows 回收站。回收站不可用就报错不删——不静默永久删除（§10.3）。
+fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
     let ps_path = path.to_string_lossy().replace('\'', "''");
     let script = format!(
         "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{ps_path}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
@@ -1594,30 +1594,37 @@ fn move_to_trash(path: &std::path::Path, packs_root: &std::path::Path) -> Result
     let st = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status();
-    if matches!(st, Ok(s) if s.success()) && !path.exists() {
-        return Ok(());
+    match st {
+        Ok(s) if s.success() && !path.exists() => Ok(()),
+        Ok(s) => Err(format!("回收站操作没有完成（退出码 {}），已取消删除", s.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()))),
+        Err(e) => Err(format!("无法调用回收站：{e}，已取消删除")),
     }
-    let trash = packs_root.join(".trash");
-    std::fs::create_dir_all(&trash).map_err(|e| format!("移入回收站失败：{e}"))?;
-    let stem = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "folder".into());
-    let ts = chrono::Local::now().format("%Y%m%d%H%M%S");
-    let dst = trash.join(format!("{stem}-{ts}"));
-    std::fs::rename(path, &dst).or_else(|_| {
-        std::fs::create_dir_all(&dst)?;
-        // 跨卷等 rename 不行时递归拷贝再删原目录
-        fn copy_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-            for e in std::fs::read_dir(src)? {
-                let e = e?;
-                let p = e.path();
-                let d = dst.join(e.file_name());
-                if p.is_dir() { std::fs::create_dir_all(&d)?; copy_all(&p, &d)?; } else { std::fs::copy(&p, &d)?; }
-            }
-            Ok(())
-        }
-        copy_all(path, &dst)?;
-        std::fs::remove_dir_all(path)
-    }).map_err(|e| format!("删除失败：{e}"))?;
-    Ok(())
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct DirStatsDto {
+    pub rel_path: String,
+    pub packs: usize,
+    pub subdirs: usize,
+}
+
+/// 删除确认用：递归统计该目录里的语音包数 + 子文件夹数（全深度）。
+#[tauri::command]
+fn dir_stats(state: tauri::State<'_, Arc<SharedApp>>, rel_path: String) -> Result<DirStatsDto, String> {
+    let clean = clean_rel_dir(&rel_path)?;
+    if clean.is_empty() {
+        return Err("不能统计根目录".into());
+    }
+    let (root, exists) = {
+        let g = state.inner.lock();
+        let root = state.packs_dir(&g.cfg, &g.data_root);
+        (root.clone(), root.join(&clean).is_dir())
+    };
+    if !exists {
+        return Err("该文件夹不存在（可能已被删除）".into());
+    }
+    let (packs, subdirs) = packs::count_recursive(&root.join(&clean));
+    Ok(DirStatsDto { rel_path: clean, packs, subdirs })
 }
 
 /// 删除文件夹（rel_path 相对 packs 根，非空目录连子目录一起）。优先移入回收站。
@@ -1645,11 +1652,36 @@ fn delete_dir(state: tauri::State<'_, Arc<SharedApp>>, rel_path: String) -> Resu
         (root, state.adapt_dir(&g.cfg, &g.data_root), v)
     };
     let target = packs_root.join(&clean);
-    move_to_trash(&target, &packs_root)?;
+    move_to_trash(&target)?;
     for (rel_dir, stem) in &victims {
         packs::purge_adapted(&adir, rel_dir, stem);
     }
-    state.stop_preview();
+    // .playing/试听善后 + 选中落点：先算「下一个存活的包」，算不出用上一个；都没有传 None
+    let (stop_preview, preserve_next) = {
+        let g = state.inner.lock();
+        let victim_names: Vec<&String> = victims.iter().map(|(_, n)| n).collect();
+        let is_victim = |name: &str| victim_names.iter().any(|n| *n == &name);
+        let stop_pv = g.preview_pack.as_ref().map(|n| is_victim(n)).unwrap_or(false);
+        let mut next_name: Option<String> = None;
+        if let Some(cur) = g.packs.get(g.pack_idx) {
+            if is_victim(&cur.name) {
+                // 下一个存活（旧顺序往后找）
+                for p in g.packs.iter().skip(g.pack_idx + 1) {
+                    if !is_victim(&p.name) { next_name = Some(p.name.clone()); break; }
+                }
+                if next_name.is_none() {
+                    // 没有下一个则上一个存活
+                    for p in g.packs.iter().take(g.pack_idx).rev() {
+                        if !is_victim(&p.name) { next_name = Some(p.name.clone()); break; }
+                    }
+                }
+            }
+        }
+        (stop_pv, next_name)
+    };
+    if stop_preview {
+        state.stop_preview();
+    }
     {
         let mut g = state.inner.lock();
         let victim_names: Vec<&String> = victims.iter().map(|(_, n)| n).collect();
@@ -1665,7 +1697,11 @@ fn delete_dir(state: tauri::State<'_, Arc<SharedApp>>, rel_path: String) -> Resu
             g.cur_dir = clean.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
         }
     }
-    state.reload_packs(None);
+    state.reload_packs(preserve_next.or_else(|| {
+        let g = state.inner.lock();
+        // 选中包没被删：保住它（None 时 reload 会按当前下标名找，这里显式给名更稳）
+        g.packs.get(g.pack_idx).map(|p| p.name.clone())
+    }));
     Ok(())
 }
 
@@ -2402,6 +2438,7 @@ pub fn run() {
             create_dir,
             rename_dir,
             delete_dir,
+            dir_stats,
             get_waveform,
             import_packs,
             save_trim,

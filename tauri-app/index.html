@@ -400,6 +400,14 @@
         <button type="button" class="ctx-item danger" data-act="delete">删除</button>
       </div>
 
+      <!-- 文件夹右键/⋯ 菜单（独立于语音包 #ctx-menu） -->
+      <div id="folder-ctx-menu" class="ctx-menu hidden" role="menu" aria-label="文件夹菜单">
+        <button type="button" class="ctx-item" data-act="open">打开文件夹</button>
+        <button type="button" class="ctx-item" data-act="rename">重命名…</button>
+        <div class="ctx-sep"></div>
+        <button type="button" class="ctx-item danger" data-act="delete">删除</button>
+      </div>
+
       <!-- ZIP 导入预览 -->
       <div id="zip-modal" class="modal-backdrop hidden">
         <div class="modal-card" style="width:min(680px,92vw);max-height:84vh">

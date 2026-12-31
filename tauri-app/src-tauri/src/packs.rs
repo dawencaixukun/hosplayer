@@ -756,6 +756,29 @@ pub fn fallback_existing_dir(packs_root: &Path, cur: &str) -> (String, bool) {
     (c, fell)
 }
 
+/// 递归统计：(语音包数, 子文件夹数)。删除确认用—必须是全深度总量，不是同层计数。
+pub fn count_recursive(dir: &Path) -> (usize, usize) {
+    fn walk(p: &Path, packs: &mut usize, subdirs: &mut usize) {
+        let Ok(rd) = fs::read_dir(p) else { return };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                *subdirs += 1;
+                walk(&path, packs, subdirs);
+            } else if path
+                .extension()
+                .map(|x| x.to_string_lossy().eq_ignore_ascii_case("wav"))
+                .unwrap_or(false)
+            {
+                *packs += 1;
+            }
+        }
+    }
+    let (mut packs, mut subdirs) = (0usize, 0usize);
+    walk(dir, &mut packs, &mut subdirs);
+    (packs, subdirs)
+}
+
 /// 列出 rel 目录下的直接子文件夹（自然序）。
 pub fn list_dirs(packs_root: &Path, rel: &str) -> Vec<DirEntryDto> {
     let base = if rel.is_empty() { packs_root.to_path_buf() } else { packs_root.join(rel) };
@@ -1466,6 +1489,23 @@ mod dir_tests {
         // 本来就在根：不触发回退（不弹 toast）
         assert_eq!(fallback_existing_dir(&root, ""), (String::new(), false));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn count_recursive_counts_all_depths() {
+        let root = tmp_dir("countrec");
+        fs::create_dir_all(root.join("抖音/搞笑/深")).unwrap();
+        write_wav(&root.join("抖音/a.wav"), 400);
+        write_wav(&root.join("抖音/搞笑/b.wav"), 400);
+        write_wav(&root.join("抖音/搞笑/深/c.wav"), 400);
+        fs::write(root.join("抖音/说明.txt"), b"x").unwrap();
+        let (packs, subdirs) = count_recursive(&root.join("抖音"));
+        assert_eq!(packs, 3);
+        assert_eq!(subdirs, 2); // 搞笑 + 深；.txt 不计
+        let empty = tmp_dir("countempty");
+        assert_eq!(count_recursive(&empty), (0, 0));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&empty);
     }
 
     #[test]

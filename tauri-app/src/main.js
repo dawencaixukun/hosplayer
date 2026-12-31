@@ -538,23 +538,25 @@ function renderSnapshot(snap) {
         <span class="pack-folder-name"></span>
         <span class="pack-folder-count"></span>
         <span class="pack-folder-actions">
-          <button class="folder-act-btn" data-act="rename" type="button" title="重命名文件夹" aria-label="重命名文件夹">
-            <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 3.6l3.2 3.2L8 15.2l-4.2 1.1 1.1-4.2z" /></svg>
-          </button>
-          <button class="folder-act-btn danger" data-act="delete" type="button" title="删除文件夹" aria-label="删除文件夹">
-            <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h12M8 5V3.6A1 1 0 0 1 9 2.6h2A1 1 0 0 1 12 3.6V5M6 5l.7 10.4A1.6 1.6 0 0 0 8.3 17h3.4a1.6 1.6 0 0 0 1.6-1.6L14 5" /></svg>
+          <button class="folder-act-btn" data-act="menu" type="button" aria-haspopup="menu" aria-expanded="false">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="4" cy="10" r="1.7"/><circle cx="10" cy="10" r="1.7"/><circle cx="16" cy="10" r="1.7"/></svg>
           </button>
         </span>`;
       row.querySelector('.pack-folder-name').textContent = d.name;
       row.querySelector('.pack-folder-count').textContent = `${d.count} 个`;
-      // 小按钮：别让进目录点击冒泡进来
-      row.querySelector('[data-act="rename"]').addEventListener('click', (e) => {
+      // ⋯ 小按钮：开文件夹菜单，别进目录
+      const menuBtn = row.querySelector('[data-act="menu"]');
+      menuBtn.setAttribute('aria-label', `「${d.name}」文件夹菜单`);
+      menuBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        beginRenameDir(row, d);
+        const rect = menuBtn.getBoundingClientRect();
+        openFolderCtxMenu(rect.left, rect.bottom + 2, d, row, menuBtn);
       });
-      row.querySelector('[data-act="delete"]').addEventListener('click', (e) => {
+      // 右键同菜单（云端 tab 一期没有文件夹行操作，此处均为本地行）
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
         e.stopPropagation();
-        confirmDeleteDir(d);
+        openFolderCtxMenu(e.clientX, e.clientY, d, row, menuBtn);
       });
       // 单击即进入；不改当前选中包
       row.addEventListener('click', () => invoke('set_dir', { dir: d.path }).catch((e) => showToast(String(e), true)));
@@ -1517,6 +1519,68 @@ progressStrip.addEventListener('keydown', (e) => {
   clearTimeout(state.scrubKeyTimer);
   state.scrubKeyTimer = setTimeout(() => { commitScrub(); }, 450);
 });
+// ── 文件夹菜单（右键 / ⋯ 同一个）：打开 / 重命名… / 删除 ──
+let folderCtxTarget = null; // { d, row, btn }
+function openFolderCtxMenu(x, y, d, row, btn) {
+  closeFolderCtxMenu(false);
+  folderCtxTarget = { d, row, btn };
+  btn?.setAttribute('aria-expanded', 'true');
+  const menu = $('folder-ctx-menu');
+  menu.classList.remove('hidden');
+  const mw = menu.offsetWidth || 152;
+  const mh = menu.offsetHeight || 120;
+  const left = Math.min(x, window.innerWidth - mw - 8);
+  const top = Math.min(y, window.innerHeight - mh - 8);
+  menu.style.left = `${Math.max(8, left)}px`;
+  menu.style.top = `${Math.max(8, top)}px`;
+  menu.querySelector('[data-act="open"]')?.focus();
+}
+function closeFolderCtxMenu(refocus) {
+  const t = folderCtxTarget;
+  folderCtxTarget = null;
+  if (t?.btn) t.btn.removeAttribute('aria-expanded');
+  $('folder-ctx-menu')?.classList.add('hidden');
+  if (refocus && t?.btn) t.btn.focus();
+}
+$('folder-ctx-menu')?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.ctx-item');
+  if (!btn || !folderCtxTarget) return;
+  const { d, row } = folderCtxTarget;
+  const act = btn.dataset.act;
+  closeFolderCtxMenu(false);
+  if (act === 'open') {
+    invoke('set_dir', { dir: d.path }).catch((err) => showToast(String(err), true));
+  } else if (act === 'rename') {
+    beginRenameDir(row, d);
+  } else if (act === 'delete') {
+    confirmDeleteDir(d);
+  }
+});
+$('folder-ctx-menu')?.addEventListener('keydown', (e) => {
+  if (!folderCtxTarget) return;
+  const items = [...$('folder-ctx-menu').querySelectorAll('.ctx-item')];
+  const i = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const next = e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length;
+    items[next]?.focus();
+  }
+});
+document.addEventListener('click', (e) => {
+  if (folderCtxTarget && !e.target.closest('#folder-ctx-menu') && !e.target.closest('[data-act="menu"]')) {
+    closeFolderCtxMenu(false);
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && folderCtxTarget) {
+    e.preventDefault();
+    closeFolderCtxMenu(true);
+  }
+});
+window.addEventListener('resize', () => closeFolderCtxMenu(false));
+window.addEventListener('scroll', () => closeFolderCtxMenu(false), true);
+window.addEventListener('blur', () => closeFolderCtxMenu(false));
+
 // ── 通用确认弹框（文件夹删除两段确认用）──
 let confirmAction = null;
 function openConfirm({ title, desc, okText, onOk }) {
@@ -1535,8 +1599,19 @@ function closeConfirm() {
 $('btn-confirm-cancel')?.addEventListener('click', closeConfirm);
 $('btn-confirm-ok')?.addEventListener('click', async () => {
   const fn = confirmAction;
-  closeConfirm();
-  if (fn) await fn();
+  if (!fn) { closeConfirm(); return; }
+  const okBtn = $('btn-confirm-ok');
+  const prevText = okBtn.textContent;
+  okBtn.disabled = true;
+  okBtn.textContent = '删除中…';
+  try {
+    await fn();
+  } finally {
+    // 第一步的 onOk 会开第二步确认框并替换 confirmAction，此时别关掉它
+    if (confirmAction === fn) closeConfirm();
+    okBtn.disabled = false;
+    okBtn.textContent = prevText;
+  }
 });
 
 // ── 文件夹行内重命名：就地换输入框（复用新建文件夹的校验文案）──
@@ -1610,6 +1685,19 @@ function beginRenameDir(row, d) {
     try {
       const created = await invoke('rename_dir', { relPath: d.path, newName: raw });
       renamingDirPath = null;
+      // 按自然序落位 + 闪 600ms（listSig 含 flash 标记会重绘并滚到可见）
+      const parent = d.path.includes('/') ? d.path.slice(0, d.path.lastIndexOf('/')) : '';
+      state.newDirFlashPath = parent ? `${parent}/${created}` : created;
+      state.newDirFlashBase = parent;
+      state.newDirFlash = true;
+      state.packListSig = '';
+      if (state.snap) renderSnapshot(state.snap);
+      clearTimeout(state.newDirFlashTimer);
+      state.newDirFlashTimer = setTimeout(() => {
+        state.newDirFlash = false;
+        state.packListSig = '';
+        if (state.snap) renderSnapshot(state.snap);
+      }, 600);
       showToast(`已重命名文件夹为「${created}」`);
     } catch (err) {
       errEl.textContent = dirNameError(String(err), raw);
@@ -1620,31 +1708,61 @@ function beginRenameDir(row, d) {
   inp.addEventListener('blur', () => setTimeout(cancel, 120));
 }
 
-// ── 删除文件夹：空目录一次确认，非空二次（回回收站）──
+// ── 删除文件夹：真空一次确认；非空两步（后端递归计数，移入回收站）──
 async function deleteDirNow(d) {
+  const okBtn = $('btn-confirm-ok');
   try {
     await invoke('delete_dir', { relPath: d.path });
-    showToast(`已删除文件夹「${d.name}」`);
+    showToast(`已删除文件夹「${d.name}」（已移到回收站）`);
   } catch (e) {
     showToast(String(e), true);
+  } finally {
+    if (okBtn) { okBtn.disabled = false; }
   }
 }
-function confirmDeleteDir(d) {
-  if (d.count > 0) {
-    openConfirm({
-      title: `删除文件夹「${d.name}」？`,
-      desc: `里面有 ${d.count} 个语音包，将连同子文件夹一起移入 Windows 回收站，可在回收站还原。确定删除吗？`,
-      okText: '移入回收站',
-      onOk: () => deleteDirNow(d),
-    });
-  } else {
-    openConfirm({
-      title: `删除文件夹「${d.name}」？`,
-      desc: '这是一个空文件夹，将移入 Windows 回收站。',
-      okText: '移入回收站',
-      onOk: () => deleteDirNow(d),
-    });
+async function confirmDeleteDir(d) {
+  let stats;
+  try {
+    stats = await invoke('dir_stats', { relPath: d.path });
+  } catch (e) {
+    showToast(String(e), true);
+    return;
   }
+  const packs = stats?.packs ?? 0;
+  const subs = stats?.subdirs ?? 0;
+  if (packs === 0 && subs === 0) {
+    openConfirm({
+      title: '删除文件夹？',
+      desc: `确定删除「${d.name}」吗？里面没有任何文件。`,
+      okText: '删除',
+      onOk: () => deleteDirNow(d),
+    });
+    return;
+  }
+  const parts = [];
+  if (packs) parts.push(`${packs} 个语音包`);
+  if (subs) parts.push(`${subs} 个子文件夹`);
+  const totalLine = parts.join('、');
+  openConfirm({
+    title: '删除文件夹？',
+    desc: `「${d.name}」里有 ${totalLine}。`,
+    okText: '继续',
+    onOk: () => {
+      const desc2 = packs > 0
+        ? `「${d.name}」里的 ${totalLine} 都会被移到回收站，可在回收站找回。`
+        : `「${d.name}」里没有语音包，但有 ${subs} 个子文件夹，都会被移到回收站，可在回收站找回。`;
+      openConfirm({
+        title: '确定要删除整个文件夹？',
+        desc: desc2,
+        okText: '仍要删除',
+        onOk: async () => {
+          const okBtn = $('btn-confirm-ok');
+          // openConfirm 已关框；deleteDirNow 里再取按钮是旧引用，这里直接置灰由其 finally 恢复
+          await deleteDirNow(d);
+        },
+      });
+    },
+  });
 }
 
 // ── 新建文件夹：列表文件夹区最上方就地输入（Enter 确认 / Esc 或点别处取消）──
